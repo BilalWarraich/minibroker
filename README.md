@@ -48,6 +48,24 @@ mbctl sub 'orders.>'
 mbctl pub orders.eu.created hello
 ```
 
+### Replay
+
+Start the broker with `-replay-size N` and it keeps the last N messages per subject in a small
+ring buffer. A subscriber can then ask for them when it connects:
+
+```
+minibroker -replay-size 50
+mbctl -replay 10 sub 'orders.*'     # last 10 matching messages first, marked (replay), then live
+```
+
+For wildcard subscriptions the history of every matching subject gets merged in publish order.
+The history snapshot and registering the subscriber happen under the broker's write lock, and
+every publish holds the read lock, so a message published right while someone subscribes is
+either replayed or delivered live, never both and never lost (`TestReplayNoGapsNoDupes`).
+
+It's off by default. It's in memory only, and it's per subject, so a client publishing to lots
+of random subjects grows memory with it. Replay is capped at the subscriber's buffer size.
+
 Also has:
 - logging + bearer token auth interceptors (unary and stream)
 - grpc health service and reflection, so `grpcurl` works
@@ -70,6 +88,10 @@ completely different topics were waiting on each other.
 
 The single-topic case doesn't improve, which makes sense, everyone still fights over the
 same topic lock. Fixing that would mean something like copy-on-write subscriber lists.
+
+(Adding replay made `Message` a bit bigger and the 16-topic number moved to ~200-220 ns/op
+even with replay off. Mostly noise between runs, maybe a little real since messages are
+copied into every subscriber's channel.)
 
 ## Running
 
@@ -104,7 +126,7 @@ grpcurl -plaintext -d '{"topic":"chat","data":"aGk="}' localhost:50051 minibroke
 grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
 ```
 
-Flags: `-addr` (`:50051`), `-buffer` per-subscriber buffer (64), `-max-drops` (100).
+Flags: `-addr` (`:50051`), `-buffer` per-subscriber buffer (64), `-max-drops` (100), `-replay-size` (0 = off).
 
 ## Deploying
 
@@ -130,5 +152,4 @@ make test
 
 ## Maybe later
 
-- replay last N messages for new subscribers
 - metrics (msgs/sec, drops per topic)

@@ -2,7 +2,9 @@
 package broker
 
 import (
+	"cmp"
 	"errors"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -16,6 +18,7 @@ type Message struct {
 	Topic       string
 	Data        []byte
 	PublishedAt time.Time
+	Replayed    bool
 }
 
 type Options struct {
@@ -23,6 +26,10 @@ type Options struct {
 	BufferSize int
 	// how many messages in a row a subscriber can miss before we kick it
 	MaxDrops int
+	// how many recent messages to keep per subject for replay, 0 = off.
+	// note this is per subject and subjects are whatever clients publish to,
+	// so memory grows with the number of distinct subjects
+	ReplaySize int
 }
 
 // Locking:
@@ -42,6 +49,10 @@ type Broker struct {
 
 	nextSubID atomic.Uint64
 	nextMsgID atomic.Uint64
+
+	// subject -> *ring. sync.Map because it's written from Publish, which only
+	// holds b.mu for reading, and keys are mostly added, rarely removed
+	history sync.Map
 }
 
 type topic struct {
@@ -113,6 +124,12 @@ func (b *Broker) topicMap(wild bool) map[string]*topic {
 
 // Subscribe to an exact subject ("orders.created") or a pattern ("orders.*", "orders.>").
 func (b *Broker) Subscribe(name string) (*Subscription, error) {
+	return b.SubscribeReplay(name, 0)
+}
+
+// SubscribeReplay is Subscribe, but the channel starts with up to `replay` of the
+// most recent messages that matched, oldest first, marked Replayed.
+func (b *Broker) SubscribeReplay(name string, replay int) (*Subscription, error) {
 	wild := isPattern(name)
 	if wild && !validPattern(name) {
 		return nil, ErrBadPattern
@@ -137,10 +154,46 @@ func (b *Broker) Subscribe(name string) (*Subscription, error) {
 		b:     b,
 		wild:  wild,
 	}
+	// we hold b.mu for writing, and every Publish holds it for reading the whole
+	// time, so no publish can sneak in between taking the history and registering
+	// the sub: each message is either replayed or delivered live, never both or neither
+	for _, m := range b.recent(name, wild, replay) {
+		m.Replayed = true
+		s.ch <- m // fits, recent() never returns more than the buffer size
+	}
+
 	t.mu.Lock()
 	t.subs[s.id] = s
 	t.mu.Unlock()
 	return s, nil
+}
+
+// recent returns the last n stored messages for a subject or pattern, oldest first.
+// needs b.mu held.
+func (b *Broker) recent(name string, wild bool, n int) []Message {
+	n = min(n, b.opts.ReplaySize, b.opts.BufferSize)
+	if n <= 0 {
+		return nil
+	}
+	var msgs []Message
+	if !wild {
+		if r, ok := b.history.Load(name); ok {
+			msgs = r.(*ring).snapshot()
+		}
+	} else {
+		// pattern: merge every matching subject's history, ids give the global order
+		b.history.Range(func(k, v any) bool {
+			if match(name, k.(string)) {
+				msgs = append(msgs, v.(*ring).snapshot()...)
+			}
+			return true
+		})
+		slices.SortFunc(msgs, func(a, b Message) int { return cmp.Compare(a.ID, b.ID) })
+	}
+	if len(msgs) > n {
+		msgs = msgs[len(msgs)-n:]
+	}
+	return msgs
 }
 
 // remove needs t.mu held
@@ -166,6 +219,14 @@ func (b *Broker) Publish(name string, data []byte) (msg Message, delivered, drop
 	defer b.mu.RUnlock()
 	if b.closed {
 		return msg, 0, 0, ErrClosed
+	}
+
+	if b.opts.ReplaySize > 0 {
+		r, ok := b.history.Load(name)
+		if !ok {
+			r, _ = b.history.LoadOrStore(name, newRing(b.opts.ReplaySize))
+		}
+		r.(*ring).add(msg)
 	}
 
 	if t := b.topics[name]; t != nil {

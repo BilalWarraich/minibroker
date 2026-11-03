@@ -26,9 +26,10 @@ import (
 
 func main() {
 	addr := flag.String("addr", "localhost:50051", "broker address")
-	useTLS := flag.Bool("tls", false, "use tls (needed for hosted brokers, e.g. something.koyeb.app:443)")
+	useTLS := flag.Bool("tls", false, "use tls for hosted brokers, e.g. something.run.app:443")
+	replay := flag.Uint("replay", 0, "sub: start with up to N recent messages")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: mbctl [-addr host:port] pub <topic> <msg> | sub <topic> | topics")
+		fmt.Fprintln(os.Stderr, "usage: mbctl [-addr host:port] pub <topic> <msg> | [-replay N] sub <topic> | topics")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -75,7 +76,7 @@ func main() {
 			flag.Usage()
 			os.Exit(2)
 		}
-		stream, err := client.Subscribe(ctx, &brokerpb.SubscribeRequest{Topic: args[1]})
+		stream, err := client.Subscribe(ctx, &brokerpb.SubscribeRequest{Topic: args[1], ReplayLast: uint32(*replay)})
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -88,7 +89,11 @@ func main() {
 				log.Fatal(err)
 			}
 			ts := time.UnixMilli(m.PublishedAtUnixMs).Format("15:04:05.000")
-			fmt.Printf("[%s] #%d %s: %s\n", ts, m.Id, m.Topic, m.Data)
+			tag := ""
+			if m.Replayed {
+				tag = " (replay)"
+			}
+			fmt.Printf("[%s] #%d %s: %s%s\n", ts, m.Id, m.Topic, m.Data, tag)
 		}
 
 	case "topics":

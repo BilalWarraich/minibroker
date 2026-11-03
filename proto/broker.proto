@@ -24,7 +24,10 @@ message PublishResponse {
 }
 
 message SubscribeRequest {
+  // exact subject or a pattern like "orders.*" / "orders.>"
   string topic = 1;
+  // start with up to this many recent messages (needs -replay-size on the server)
+  uint32 replay_last = 2;
 }
 
 message Message {
@@ -32,6 +35,8 @@ message Message {
   string topic = 2;
   bytes data = 3;
   int64 published_at_unix_ms = 4;
+  // true for messages sent because of replay_last, not live
+  bool replayed = 5;
 }
 
 message ListTopicsRequest {}

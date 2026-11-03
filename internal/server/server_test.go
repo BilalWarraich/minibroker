@@ -130,3 +130,29 @@ func TestSubscriberDisconnectCleansUp(t *testing.T) {
 	}
 	t.Fatal("subscription was not cleaned up after client cancelled")
 }
+
+func TestSubscribeReplay(t *testing.T) {
+	c := startServer(t, broker.New(broker.Options{ReplaySize: 5}), "")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	for _, d := range []string{"one", "two"} {
+		if _, err := c.Publish(ctx, &brokerpb.PublishRequest{Topic: "news", Data: []byte(d)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stream, err := c.Subscribe(ctx, &brokerpb.SubscribeRequest{Topic: "news", ReplayLast: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"one", "two"} {
+		m, err := stream.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(m.Data) != want || !m.Replayed {
+			t.Fatalf("got %q replayed=%v", m.Data, m.Replayed)
+		}
+	}
+}

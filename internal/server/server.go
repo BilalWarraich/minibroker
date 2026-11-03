@@ -51,7 +51,7 @@ func (s *Server) Subscribe(req *brokerpb.SubscribeRequest, stream brokerpb.Broke
 		return status.Error(codes.InvalidArgument, "topic is required")
 	}
 
-	sub, err := s.b.Subscribe(req.GetTopic())
+	sub, err := s.b.SubscribeReplay(req.GetTopic(), int(req.GetReplayLast()))
 	if errors.Is(err, broker.ErrBadPattern) {
 		return status.Error(codes.InvalidArgument, "bad pattern, wildcards (* or >) must be whole tokens and > only at the end")
 	}
@@ -77,6 +77,7 @@ func (s *Server) Subscribe(req *brokerpb.SubscribeRequest, stream brokerpb.Broke
 				Topic:             m.Topic,
 				Data:              m.Data,
 				PublishedAtUnixMs: m.PublishedAt.UnixMilli(),
+				Replayed:          m.Replayed,
 			})
 			if err != nil {
 				return err

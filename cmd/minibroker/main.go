@@ -23,6 +23,7 @@ func main() {
 	addr := flag.String("addr", ":50051", "listen address")
 	buf := flag.Int("buffer", 64, "per-subscriber buffer size")
 	maxDrops := flag.Int("max-drops", 100, "kick a subscriber after this many dropped messages in a row")
+	replaySize := flag.Int("replay-size", 0, "keep this many recent messages per subject for replay (0 = off)")
 	flag.Parse()
 
 	// koyeb / cloud run etc. tell us the port through env
@@ -37,7 +38,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	b := broker.New(broker.Options{BufferSize: *buf, MaxDrops: *maxDrops})
+	b := broker.New(broker.Options{BufferSize: *buf, MaxDrops: *maxDrops, ReplaySize: *replaySize})
 	auth := server.Auth{Token: token}
 
 	gs := grpc.NewServer(

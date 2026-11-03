@@ -196,3 +196,84 @@ func TestWildcardCloseCleansUp(t *testing.T) {
 		t.Fatal("pattern should be gone after Close")
 	}
 }
+
+func TestReplay(t *testing.T) {
+	b := New(Options{ReplaySize: 3})
+	for _, d := range []string{"1", "2", "3", "4"} {
+		b.Publish("orders.created", []byte(d))
+	}
+
+	s, err := b.SubscribeReplay("orders.created", 10) // asks for more than we keep
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"2", "3", "4"} {
+		m := recv(t, s)
+		if string(m.Data) != want || !m.Replayed {
+			t.Fatalf("got %q replayed=%v, want %q", m.Data, m.Replayed, want)
+		}
+	}
+
+	// live messages come after the replayed ones and aren't marked
+	b.Publish("orders.created", []byte("5"))
+	if m := recv(t, s); string(m.Data) != "5" || m.Replayed {
+		t.Fatalf("live message wrong: %q replayed=%v", m.Data, m.Replayed)
+	}
+}
+
+func TestReplayWildcardMergesInOrder(t *testing.T) {
+	b := New(Options{ReplaySize: 10})
+	b.Publish("orders.created", []byte("a"))
+	b.Publish("payments.done", []byte("x"))
+	b.Publish("orders.paid", []byte("b"))
+	b.Publish("orders.created", []byte("c"))
+
+	s, _ := b.SubscribeReplay("orders.*", 2)
+	for _, want := range []string{"b", "c"} {
+		if m := recv(t, s); string(m.Data) != want {
+			t.Fatalf("got %q want %q", m.Data, want)
+		}
+	}
+}
+
+func TestReplayOff(t *testing.T) {
+	b := New(Options{}) // ReplaySize 0
+	b.Publish("t", []byte("old"))
+	s, _ := b.SubscribeReplay("t", 5)
+	select {
+	case m := <-s.C():
+		t.Fatalf("replay is off but got %q", m.Data)
+	default:
+	}
+}
+
+// publishing while subscribing: every message must show up exactly once,
+// either as a replay or live
+func TestReplayNoGapsNoDupes(t *testing.T) {
+	const total = 2000
+	b := New(Options{ReplaySize: 64, BufferSize: 4096, MaxDrops: 1 << 30})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < total; i++ {
+			b.Publish("t", nil)
+		}
+	}()
+
+	// subscribe somewhere in the middle of the stream
+	for b.nextMsgID.Load() < total/2 {
+	}
+	s, _ := b.SubscribeReplay("t", 64)
+	<-done
+
+	var got []uint64
+	for len(got) == 0 || got[len(got)-1] < total {
+		got = append(got, recv(t, s).ID)
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i] != got[i-1]+1 {
+			t.Fatalf("gap or duplicate between %d and %d", got[i-1], got[i])
+		}
+	}
+}
