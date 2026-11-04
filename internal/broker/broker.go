@@ -48,7 +48,11 @@ type Broker struct {
 	closed   bool
 
 	nextSubID atomic.Uint64
-	nextMsgID atomic.Uint64
+	nextMsgID atomic.Uint64 // doubles as the "published" counter
+
+	// counts from topics that have been removed, so Stats() totals never go
+	// backwards. guarded by b.mu (write)
+	retired counts
 
 	// subject -> *ring. sync.Map because it's written from Publish, which only
 	// holds b.mu for reading, and keys are mostly added, rarely removed
@@ -58,6 +62,20 @@ type Broker struct {
 type topic struct {
 	mu   sync.Mutex
 	subs map[uint64]*Subscription
+	// stats live here, under the topic lock deliver already holds. A shared
+	// atomic counter for these made the many-topics benchmark ~17% slower
+	// (every core writing the same cache line), this costs nothing extra.
+	counts counts
+}
+
+type counts struct {
+	delivered, dropped, kicked uint64
+}
+
+func (c *counts) add(o counts) {
+	c.delivered += o.delivered
+	c.dropped += o.dropped
+	c.kicked += o.kicked
 }
 
 func New(opts Options) *Broker {
@@ -111,7 +129,7 @@ func (s *Subscription) Close() {
 	// only drop the topic if it's still the one we belong to
 	m := b.topicMap(s.wild)
 	if empty && m[s.topic] == s.t {
-		delete(m, s.topic)
+		b.retireTopic(m, s.topic, s.t)
 	}
 }
 
@@ -244,6 +262,15 @@ func (b *Broker) Publish(name string, data []byte) (msg Message, delivered, drop
 	return msg, delivered, dropped, nil
 }
 
+// retireTopic removes a topic and keeps its counts. needs b.mu held for writing,
+// which also means no Publish is touching t right now.
+func (b *Broker) retireTopic(m map[string]*topic, name string, t *topic) {
+	t.mu.Lock()
+	b.retired.add(t.counts)
+	t.mu.Unlock()
+	delete(m, name)
+}
+
 // deliver does a non-blocking send to every subscriber of t.
 // A kicked subscriber can leave t empty, it stays in the map until the next
 // Close cleans it up, Topics() just skips it. Not worth the write lock here.
@@ -262,10 +289,47 @@ func (t *topic) deliver(msg Message, maxDrops int) (delivered, dropped int) {
 				// deleting from a map while ranging over it is fine in go
 				s.kicked = true
 				t.remove(s)
+				t.counts.kicked++
 			}
 		}
 	}
+	t.counts.delivered += uint64(delivered)
+	t.counts.dropped += uint64(dropped)
 	return delivered, dropped
+}
+
+// Stats is a snapshot of the broker's counters, for metrics.
+type Stats struct {
+	Published   uint64
+	Delivered   uint64 // counts once per subscriber that got it
+	Dropped     uint64 // same, once per subscriber whose buffer was full
+	Kicked      uint64
+	Subscribers int
+}
+
+// Stats adds up every topic, so it's O(topics). Fine for a scrape every few
+// seconds, don't call it on a hot path.
+func (b *Broker) Stats() Stats {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	total := b.retired
+	subs := 0
+	for _, m := range []map[string]*topic{b.topics, b.patterns} {
+		for _, t := range m {
+			t.mu.Lock()
+			total.add(t.counts)
+			subs += len(t.subs)
+			t.mu.Unlock()
+		}
+	}
+	return Stats{
+		Published:   b.nextMsgID.Load(),
+		Delivered:   total.delivered,
+		Dropped:     total.dropped,
+		Kicked:      total.kicked,
+		Subscribers: subs,
+	}
 }
 
 type TopicInfo struct {
@@ -306,7 +370,7 @@ func (b *Broker) Close() {
 				t.remove(s)
 			}
 			t.mu.Unlock()
-			delete(m, name)
+			b.retireTopic(m, name, t)
 		}
 	}
 }

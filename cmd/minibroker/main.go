@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -12,7 +14,9 @@ import (
 
 	"github.com/BilalWarraich/minibroker/gen/brokerpb"
 	"github.com/BilalWarraich/minibroker/internal/broker"
+	"github.com/BilalWarraich/minibroker/internal/metrics"
 	"github.com/BilalWarraich/minibroker/internal/server"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -24,6 +28,7 @@ func main() {
 	buf := flag.Int("buffer", 64, "per-subscriber buffer size")
 	maxDrops := flag.Int("max-drops", 100, "kick a subscriber after this many dropped messages in a row")
 	replaySize := flag.Int("replay-size", 0, "keep this many recent messages per subject for replay (0 = off)")
+	metricsAddr := flag.String("metrics-addr", ":9090", "serve prometheus /metrics here (empty = off)")
 	flag.Parse()
 
 	// koyeb / cloud run etc. tell us the port through env
@@ -61,6 +66,21 @@ func main() {
 		}
 	}()
 
+	// metrics on their own port, plain http, so they can stay internal while
+	// the grpc port is the public one
+	var metricsSrv *http.Server
+	if *metricsAddr != "" {
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", promhttp.HandlerFor(metrics.NewRegistry(b), promhttp.HandlerOpts{}))
+		metricsSrv = &http.Server{Addr: *metricsAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		go func() {
+			log.Printf("metrics on %s/metrics", *metricsAddr)
+			if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("metrics server: %v", err)
+			}
+		}()
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	<-ctx.Done()
@@ -81,5 +101,11 @@ func main() {
 	case <-time.After(10 * time.Second):
 		log.Println("graceful stop timed out, forcing")
 		gs.Stop()
+	}
+
+	if metricsSrv != nil {
+		mctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = metricsSrv.Shutdown(mctx)
 	}
 }

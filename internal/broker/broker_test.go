@@ -277,3 +277,36 @@ func TestReplayNoGapsNoDupes(t *testing.T) {
 		}
 	}
 }
+
+func TestStats(t *testing.T) {
+	b := New(Options{BufferSize: 1, MaxDrops: 2})
+	fast, _ := b.Subscribe("t")
+	b.Subscribe("t") // never reads, gets kicked
+
+	b.Publish("t", nil) // both get it (buffer 1)
+	<-fast.C()
+	b.Publish("t", nil) // fast gets it, slow drops (1)
+	<-fast.C()
+	b.Publish("t", nil) // fast gets it, slow drops (2) -> kicked
+	<-fast.C()
+
+	st := b.Stats()
+	want := Stats{Published: 3, Delivered: 4, Dropped: 2, Kicked: 1, Subscribers: 1}
+	if st != want {
+		t.Fatalf("got %+v\nwant %+v", st, want)
+	}
+}
+
+// counters must never go down, even when a topic is removed (prometheus counters
+// that decrease look like a restart and mess up rate())
+func TestStatsSurviveTopicRemoval(t *testing.T) {
+	b := New(Options{})
+	s, _ := b.Subscribe("tmp")
+	b.Publish("tmp", nil)
+	<-s.C()
+	s.Close() // last sub, topic gets removed
+
+	if st := b.Stats(); st.Delivered != 1 || st.Subscribers != 0 {
+		t.Fatalf("got %+v", st)
+	}
+}

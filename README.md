@@ -73,6 +73,25 @@ Also has:
 
 No persistence, no acks, at-most-once delivery. Messages published to a topic with no subscribers are just gone.
 
+## Metrics
+
+Prometheus metrics on a separate plain-http port (`-metrics-addr`, default `:9090`, empty turns it off),
+so the metrics can stay internal while the grpc port is the public one:
+
+```
+curl localhost:9090/metrics | grep minibroker_
+```
+
+`minibroker_messages_published_total`, `_delivered_total`, `_dropped_total`,
+`minibroker_subscribers_kicked_total` and the `minibroker_subscribers` gauge.
+
+None of them are labelled by topic. Topic names come from clients, so labelling by topic would let any
+client create unlimited time series (`orders.<uuid>` = one new series per message).
+
+The counters live inside each topic, under the lock `Publish` already holds. My first version used shared
+atomic counters and the 16-topic benchmark got ~17% slower (210 -> 246 ns/op) because every core was
+writing the same cache line, moving them into the topics brought it back to ~210.
+
 ## Performance
 
 Each topic has its own lock, the broker-wide lock is only held for reading during `Publish`
@@ -126,7 +145,7 @@ grpcurl -plaintext -d '{"topic":"chat","data":"aGk="}' localhost:50051 minibroke
 grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
 ```
 
-Flags: `-addr` (`:50051`), `-buffer` per-subscriber buffer (64), `-max-drops` (100), `-replay-size` (0 = off).
+Flags: `-addr` (`:50051`), `-buffer` per-subscriber buffer (64), `-max-drops` (100), `-replay-size` (0 = off), `-metrics-addr` (`:9090`).
 
 ## Deploying
 
@@ -152,4 +171,7 @@ make test
 
 ## Maybe later
 
-- metrics (msgs/sec, drops per topic)
+- a trie for wildcard subscriptions instead of checking every pattern on each publish
+- copy-on-write subscriber lists so a single hot topic scales across cores
+- persistence + acks for at-least-once delivery (right now it's at-most-once)
+
