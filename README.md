@@ -149,9 +149,42 @@ Flags: `-addr` (`:50051`), `-buffer` per-subscriber buffer (64), `-max-drops` (1
 
 ## Deploying
 
-Not hosted anywhere right now. grpc needs HTTP/2 all the way through, which most free tiers
-don't do. Google Cloud Run supports it (set `MINIBROKER_TOKEN`, it reads `PORT` already),
-then connect with `mbctl -tls -addr <service>.run.app:443 ...`.
+Not hosted anywhere right now. grpc needs HTTP/2 all the way through to the container, and most
+free tiers terminate HTTP/2 at their proxy and talk HTTP/1.1 to you, which breaks grpc. Google
+Cloud Run can pass HTTP/2 through (`--use-http2`). Its free tier covers a demo easily, but it
+needs a billing account (set a budget alert).
+
+```
+gcloud run deploy minibroker \
+  --source . \
+  --region europe-west1 \
+  --use-http2 \
+  --timeout 3600 \
+  --max-instances 1 \
+  --allow-unauthenticated \
+  --set-env-vars MINIBROKER_TOKEN=<something random> \
+  --args="-metrics-addr="
+```
+
+Things that matter here:
+
+- `--use-http2` makes Cloud Run send plain HTTP/2 (h2c) to the container, which is what the grpc
+  server speaks. Without it you get connection errors that look unrelated.
+- it reads `PORT` (Cloud Run sets 8080), so no `-addr` needed.
+- `--timeout 3600`: Cloud Run cuts any request after the timeout, and a `Subscribe` stream is one
+  long request. Default is 5 min, max is 60, so subscribers have to reconnect at least hourly.
+- `--max-instances 1`: everything is in memory, two instances would be two separate brokers.
+  (And scaling to zero loses the replay buffer, fine for a demo.)
+- Cloud Run only exposes one port, so the metrics server is turned off with `-metrics-addr=`.
+- set `MINIBROKER_TOKEN`, it's public otherwise.
+
+Then from your machine (TLS is done by Cloud Run):
+
+```
+export MINIBROKER_TOKEN=<same token>
+go run ./cmd/mbctl -tls -addr minibroker-xxxxx.a.run.app:443 sub 'orders.>'
+go run ./cmd/mbctl -tls -addr minibroker-xxxxx.a.run.app:443 pub orders.created hello
+```
 
 ## Regenerating the proto code
 

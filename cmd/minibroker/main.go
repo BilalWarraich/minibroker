@@ -31,7 +31,7 @@ func main() {
 	metricsAddr := flag.String("metrics-addr", ":9090", "serve prometheus /metrics here (empty = off)")
 	flag.Parse()
 
-	// koyeb / cloud run etc. tell us the port through env
+	// cloud run (and most hosts) tell us the port through env
 	if port := os.Getenv("PORT"); port != "" {
 		*addr = ":" + port
 	}
