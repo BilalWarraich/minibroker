@@ -138,6 +138,13 @@ MINIBROKER_TOKEN=secret go run ./cmd/minibroker
 MINIBROKER_TOKEN=secret go run ./cmd/mbctl topics
 ```
 
+Or with docker (the image has both binaries):
+
+```
+docker build -t minibroker .
+docker run -p 50051:50051 -p 9090:9090 minibroker -replay-size 20
+```
+
 grpcurl:
 
 ```
@@ -188,7 +195,8 @@ go run ./cmd/mbctl -tls -addr minibroker-xxxxx.a.run.app:443 pub orders.created 
 
 ## Regenerating the proto code
 
-Generated code is committed so you don't need protoc just to build. If you change `proto/broker.proto`:
+Generated code is committed so you don't need protoc just to build. If you change `proto/broker.proto`
+you need `protoc` itself (e.g. `apt install protobuf-compiler` / `brew install protobuf`) plus the two go plugins:
 
 ```
 go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
