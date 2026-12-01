@@ -50,6 +50,10 @@ var (
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
+// syncFile is how data gets fsynced. A var so tests can make it fail like a
+// dying disk would.
+var syncFile = func(f *os.File) error { return f.Sync() }
+
 // SyncPolicy says when appended data is fsynced, i.e. actually on the disk and
 // not just in the OS page cache. This is the durability vs throughput knob.
 type SyncPolicy int
@@ -116,7 +120,10 @@ type Log struct {
 	segments []*segment // sorted by base offset, last one is active
 	dirty    bool       // appended since the last fsync
 	closed   bool
+	failed   error // set when an fsync fails, after that the log refuses writes
 	Recovery RecoveryInfo
+
+	gc groupCommit
 
 	stop chan struct{}
 	wg   sync.WaitGroup
@@ -153,6 +160,7 @@ func Open(dir string, opts Options) (*Log, error) {
 		return nil, err
 	}
 	l := &Log{dir: dir, opts: opts, stop: make(chan struct{})}
+	l.gc.cond = sync.NewCond(&l.gc.mu)
 	for i, base := range bases {
 		last := i == len(bases)-1
 		s, truncated, err := openSegment(dir, base, last)
@@ -365,15 +373,29 @@ func (s *segment) close() {
 	s.idx.Close()
 }
 
-// Append writes a record and returns its offset.
+// Append writes a record and returns its offset. With SyncAlways it only
+// returns once the record is on disk.
 func (l *Log) Append(data []byte, t time.Time) (uint64, error) {
 	if len(data) > MaxRecordSize {
 		return 0, ErrTooBig
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	off, err := l.appendLocked(data, t)
+	l.mu.Unlock()
+	if err != nil || l.opts.Sync != SyncAlways {
+		return off, err
+	}
+	// wait for the disk without holding l.mu, so other appends can line up
+	// behind the same fsync (group commit)
+	return off, l.waitDurable(off + 1)
+}
+
+func (l *Log) appendLocked(data []byte, t time.Time) (uint64, error) {
 	if l.closed {
 		return 0, ErrClosed
+	}
+	if l.failed != nil {
+		return 0, l.failed
 	}
 
 	s := l.active()
@@ -407,21 +429,91 @@ func (l *Log) Append(data []byte, t time.Time) (uint64, error) {
 	}
 	s.positions = append(s.positions, uint32(s.size))
 	s.size += recSize
-
-	if l.opts.Sync == SyncAlways {
-		if err := s.log.Sync(); err != nil {
-			return 0, err
-		}
-	} else {
-		l.dirty = true
-	}
+	l.dirty = true
 	return off, nil
+}
+
+// groupCommit lets concurrent SyncAlways appends share fsyncs. Whoever finds
+// no fsync running starts one, covering everything written so far; everyone
+// who arrives meanwhile waits for the next one. Under load that's one fsync
+// per batch instead of one per record, with the same guarantee: Append doesn't
+// return until its record is on disk.
+type groupCommit struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	synced  uint64 // every offset below this is on disk
+	syncing bool
+	err     error
+}
+
+func (l *Log) waitDurable(target uint64) error {
+	gc := &l.gc
+	gc.mu.Lock()
+	defer gc.mu.Unlock()
+	for gc.synced < target {
+		if gc.err != nil {
+			return gc.err
+		}
+		if gc.syncing {
+			gc.cond.Wait()
+			continue
+		}
+		gc.syncing = true
+		gc.mu.Unlock()
+		upto, err := l.syncActive()
+		gc.mu.Lock()
+		gc.syncing = false
+		if err != nil {
+			gc.err = err
+		} else if upto > gc.synced {
+			gc.synced = upto
+		}
+		gc.cond.Broadcast()
+	}
+	return nil
+}
+
+// syncActive fsyncs the active segment and returns the offset everything below
+// which is now durable. Older segments were fsynced when they were rolled.
+func (l *Log) syncActive() (uint64, error) {
+	l.mu.RLock()
+	s := l.active()
+	upto := s.next()
+	closed := l.closed
+	l.mu.RUnlock()
+	if closed {
+		return 0, ErrClosed
+	}
+	if err := syncFile(s.log); err != nil {
+		l.fail(err)
+		return 0, l.failedErr()
+	}
+	return upto, nil
+}
+
+// fail marks the log as broken. After a failed fsync Linux may already have
+// dropped the dirty pages, so retrying and reporting success could lie about
+// data that's gone (the postgres "fsyncgate" problem). Safer to stop writing
+// and make someone look at the disk.
+func (l *Log) fail(err error) {
+	l.mu.Lock()
+	if l.failed == nil {
+		l.failed = fmt.Errorf("commitlog: fsync failed, refusing writes: %w", err)
+		log.Print(l.failed)
+	}
+	l.mu.Unlock()
+}
+
+func (l *Log) failedErr() error {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.failed
 }
 
 // roll seals the active segment and starts a new one. Needs l.mu held.
 func (l *Log) roll() error {
 	old := l.active()
-	if err := old.log.Sync(); err != nil {
+	if err := syncFile(old.log); err != nil {
 		return err
 	}
 	if err := old.idx.Sync(); err != nil {
@@ -533,8 +625,12 @@ func (l *Log) syncLocked() error {
 	if l.closed || !l.dirty {
 		return nil
 	}
-	if err := l.active().log.Sync(); err != nil {
-		return err
+	if err := syncFile(l.active().log); err != nil {
+		if l.failed == nil {
+			l.failed = fmt.Errorf("commitlog: fsync failed, refusing writes: %w", err)
+			log.Print(l.failed)
+		}
+		return l.failed
 	}
 	l.dirty = false
 	return nil

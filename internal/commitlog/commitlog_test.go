@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -339,5 +340,82 @@ func BenchmarkRead(b *testing.B) {
 		if _, err := l.Read(uint64(i % 10000)); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// many goroutines appending to one log at once, which is what happens when
+// lots of producers publish to the same topic
+func BenchmarkAppendParallel(b *testing.B) {
+	payload := bytes.Repeat([]byte("x"), 256)
+	for _, p := range []SyncPolicy{SyncNever, SyncAlways} {
+		b.Run("sync="+p.String(), func(b *testing.B) {
+			l, err := Open(b.TempDir(), Options{Sync: p})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer l.Close()
+			b.SetBytes(int64(len(payload)))
+			b.SetParallelism(8) // 8 goroutines per core
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					if _, err := l.Append(payload, time.Now()); err != nil {
+						b.Error(err)
+						return
+					}
+				}
+			})
+		})
+	}
+}
+
+// with SyncAlways, every Append that returned has to be durable, also when
+// lots of them share fsyncs
+func TestGroupCommitConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	l, _ := Open(dir, Options{Sync: SyncAlways})
+	var wg sync.WaitGroup
+	for w := 0; w < 16; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				off, err := l.Append([]byte("x"), time.Now())
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				l.gc.mu.Lock()
+				synced := l.gc.synced
+				l.gc.mu.Unlock()
+				if synced <= off {
+					t.Errorf("Append(%d) returned before it was synced (synced=%d)", off, synced)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	l.Close()
+	l = mustOpen(t, dir, Options{})
+	if l.NextOffset() != 800 {
+		t.Fatalf("next = %d", l.NextOffset())
+	}
+}
+
+func TestFsyncFailureStopsWrites(t *testing.T) {
+	l := mustOpen(t, t.TempDir(), Options{Sync: SyncAlways})
+	appendN(t, l, 3)
+
+	// the disk starts failing fsyncs
+	orig := syncFile
+	syncFile = func(*os.File) error { return syscall.EIO }
+	if _, err := l.Append([]byte("x"), time.Now()); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("expected EIO, got %v", err)
+	}
+	// even once the disk "recovers", the log must not pretend all is well
+	syncFile = orig
+	_, err := l.Append([]byte("y"), time.Now())
+	if err == nil || !strings.Contains(err.Error(), "refusing writes") {
+		t.Fatalf("after a failed fsync writes must be refused, got %v", err)
 	}
 }
