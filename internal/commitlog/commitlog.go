@@ -376,18 +376,33 @@ func (s *segment) close() {
 // Append writes a record and returns its offset. With SyncAlways it only
 // returns once the record is on disk.
 func (l *Log) Append(data []byte, t time.Time) (uint64, error) {
+	off, err := l.Write(data, t)
+	if err != nil {
+		return 0, err
+	}
+	return off, l.WaitDurable(off)
+}
+
+// Write is Append without waiting for the disk. Callers that need to do
+// something between writing and acknowledging (the broker delivers to live
+// subscribers) call Write, then WaitDurable.
+func (l *Log) Write(data []byte, t time.Time) (uint64, error) {
 	if len(data) > MaxRecordSize {
 		return 0, ErrTooBig
 	}
 	l.mu.Lock()
-	off, err := l.appendLocked(data, t)
-	l.mu.Unlock()
-	if err != nil || l.opts.Sync != SyncAlways {
-		return off, err
+	defer l.mu.Unlock()
+	return l.appendLocked(data, t)
+}
+
+// WaitDurable blocks until off is on disk. Only SyncAlways waits; with the
+// other policies there's nothing to wait for. Waiting happens without holding
+// l.mu, so other appends can line up behind the same fsync (group commit).
+func (l *Log) WaitDurable(off uint64) error {
+	if l.opts.Sync != SyncAlways {
+		return nil
 	}
-	// wait for the disk without holding l.mu, so other appends can line up
-	// behind the same fsync (group commit)
-	return off, l.waitDurable(off + 1)
+	return l.waitDurable(off + 1)
 }
 
 func (l *Log) appendLocked(data []byte, t time.Time) (uint64, error) {

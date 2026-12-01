@@ -4,21 +4,34 @@ package broker
 import (
 	"cmp"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/BilalWarraich/minibroker/internal/commitlog"
 )
 
-var ErrClosed = errors.New("broker closed")
+var (
+	ErrClosed        = errors.New("broker closed")
+	ErrNotPersistent = errors.New("subscribing from an offset needs the broker to run with a data dir")
+	ErrFromPattern   = errors.New("subscribing from an offset only works on an exact subject, not a pattern")
+)
 
 type Message struct {
-	ID          uint64
+	ID          uint64 // in-memory counter, starts over when the broker restarts
 	Topic       string
 	Data        []byte
 	PublishedAt time.Time
 	Replayed    bool
+	// Offset is the position in the subject's on-disk log, only set (and
+	// Persisted true) when the broker runs with a DataDir. Unlike ID it
+	// survives restarts and is what consumers should keep track of.
+	Offset    uint64
+	Persisted bool
 }
 
 type Options struct {
@@ -30,13 +43,19 @@ type Options struct {
 	// note this is per subject and subjects are whatever clients publish to,
 	// so memory grows with the number of distinct subjects
 	ReplaySize int
+	// DataDir turns on persistence: every subject gets a commitlog under
+	// DataDir/topics/<subject>. Empty = in memory only, like before.
+	DataDir string
+	Log     commitlog.Options
 }
 
 // Locking:
 //   - b.mu guards the topics map and closed. Publish only takes it for reading,
 //     so publishers on different topics don't block each other.
 //   - topic.mu guards that topic's subscribers (and their drops/kicked).
-//   - always lock b.mu before topic.mu, never the other way around.
+//   - with persistence, subjectLog.mu serializes write+deliver for one subject
+//     so subscribers see offsets in order.
+//   - lock order: b.mu, then subjectLog.mu, then topic.mu. Never the other way.
 type Broker struct {
 	opts Options
 
@@ -57,6 +76,15 @@ type Broker struct {
 	// subject -> *ring. sync.Map because it's written from Publish, which only
 	// holds b.mu for reading, and keys are mostly added, rarely removed
 	history sync.Map
+
+	// subject -> *subjectLog, only with DataDir. Same sync.Map reasoning.
+	logs   sync.Map
+	openMu sync.Mutex // so two publishers don't open the same log twice
+}
+
+type subjectLog struct {
+	mu  sync.Mutex
+	log *commitlog.Log
 }
 
 type topic struct {
@@ -158,20 +186,10 @@ func (b *Broker) SubscribeReplay(name string, replay int) (*Subscription, error)
 	if b.closed {
 		return nil, ErrClosed
 	}
-	m := b.topicMap(wild)
-	t := m[name]
-	if t == nil {
-		t = &topic{subs: make(map[uint64]*Subscription)}
-		m[name] = t
+	if !wild && !validSubject(name) {
+		return nil, ErrBadSubject
 	}
-	s := &Subscription{
-		id:    b.nextSubID.Add(1),
-		topic: name,
-		t:     t,
-		ch:    make(chan Message, b.opts.BufferSize),
-		b:     b,
-		wild:  wild,
-	}
+	s := b.newSubLocked(name, wild)
 	// we hold b.mu for writing, and every Publish holds it for reading the whole
 	// time, so no publish can sneak in between taking the history and registering
 	// the sub: each message is either replayed or delivered live, never both or neither
@@ -179,11 +197,123 @@ func (b *Broker) SubscribeReplay(name string, replay int) (*Subscription, error)
 		m.Replayed = true
 		s.ch <- m // fits, recent() never returns more than the buffer size
 	}
-
-	t.mu.Lock()
-	t.subs[s.id] = s
-	t.mu.Unlock()
+	b.registerLocked(s)
 	return s, nil
+}
+
+// newSubLocked makes a subscription and its topic entry, not registered yet.
+// needs b.mu held for writing.
+func (b *Broker) newSubLocked(name string, wild bool) *Subscription {
+	m := b.topicMap(wild)
+	t := m[name]
+	if t == nil {
+		t = &topic{subs: make(map[uint64]*Subscription)}
+		m[name] = t
+	}
+	return &Subscription{
+		id:    b.nextSubID.Add(1),
+		topic: name,
+		t:     t,
+		ch:    make(chan Message, b.opts.BufferSize),
+		b:     b,
+		wild:  wild,
+	}
+}
+
+func (b *Broker) registerLocked(s *Subscription) {
+	s.t.mu.Lock()
+	s.t.subs[s.id] = s
+	s.t.mu.Unlock()
+}
+
+// SubscribeFrom reads the subject's log from `from` and hands each record to
+// deliver, then switches to live delivery with no gap and no duplicate.
+//
+// Catching up happens without any broker lock (it can take a while). When the
+// reader thinks it's at the end it takes b.mu for writing, which no publish can
+// hold at the same time, and checks again: if nothing new was written it
+// registers the live subscription right there, otherwise it lets go, reads the
+// few new records and tries again.
+//
+// A `from` older than what retention kept starts at the oldest record; one
+// past the end just starts live.
+func (b *Broker) SubscribeFrom(name string, from uint64, deliver func(Message) error) (*Subscription, error) {
+	if b.opts.DataDir == "" {
+		return nil, ErrNotPersistent
+	}
+	if isPattern(name) {
+		return nil, ErrFromPattern
+	}
+	if !validSubject(name) {
+		return nil, ErrBadSubject
+	}
+	sl, err := b.subjectLog(name)
+	if err != nil {
+		return nil, err
+	}
+
+	next := from
+	for {
+		if oldest := sl.log.OldestOffset(); next < oldest {
+			next = oldest
+		}
+		end := sl.log.NextOffset()
+		if next > end {
+			next = end
+		}
+		for next < end {
+			r, err := sl.log.Read(next)
+			if errors.Is(err, commitlog.ErrOutOfRange) {
+				// retention deleted it while we were reading, skip ahead
+				next = sl.log.OldestOffset()
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			err = deliver(Message{
+				Topic: name, Data: r.Data, PublishedAt: r.Time,
+				Offset: r.Offset, Persisted: true, Replayed: true,
+			})
+			if err != nil {
+				return nil, err
+			}
+			next++
+		}
+
+		b.mu.Lock()
+		if b.closed {
+			b.mu.Unlock()
+			return nil, ErrClosed
+		}
+		if sl.log.NextOffset() == next {
+			s := b.newSubLocked(name, false)
+			b.registerLocked(s)
+			b.mu.Unlock()
+			return s, nil
+		}
+		b.mu.Unlock()
+	}
+}
+
+// subjectLog opens the log for a subject the first time it's used.
+func (b *Broker) subjectLog(name string) (*subjectLog, error) {
+	if v, ok := b.logs.Load(name); ok {
+		return v.(*subjectLog), nil
+	}
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
+	if v, ok := b.logs.Load(name); ok {
+		return v.(*subjectLog), nil
+	}
+	// validSubject already made sure the name can't escape the data dir
+	l, err := commitlog.Open(filepath.Join(b.opts.DataDir, "topics", name), b.opts.Log)
+	if err != nil {
+		return nil, fmt.Errorf("open log for %q: %w", name, err)
+	}
+	sl := &subjectLog{log: l}
+	b.logs.Store(name, sl)
+	return sl, nil
 }
 
 // recent returns the last n stored messages for a subject or pattern, oldest first.
@@ -226,6 +356,9 @@ func (b *Broker) Publish(name string, data []byte) (msg Message, delivered, drop
 	if isPattern(name) {
 		return msg, 0, 0, ErrWildcardInPub
 	}
+	if !validSubject(name) {
+		return msg, 0, 0, ErrBadSubject
+	}
 	msg = Message{
 		ID:          b.nextMsgID.Add(1),
 		Topic:       name,
@@ -239,6 +372,39 @@ func (b *Broker) Publish(name string, data []byte) (msg Message, delivered, drop
 		return msg, 0, 0, ErrClosed
 	}
 
+	if b.opts.DataDir == "" {
+		delivered, dropped = b.deliverAll(name, msg)
+		return msg, delivered, dropped, nil
+	}
+
+	// persistent: write and deliver under the subject's lock so live
+	// subscribers get offsets in order, then wait for the disk outside it so
+	// concurrent publishers to this subject can share an fsync
+	sl, err := b.subjectLog(name)
+	if err != nil {
+		return msg, 0, 0, err
+	}
+	sl.mu.Lock()
+	off, err := sl.log.Write(data, msg.PublishedAt)
+	if err != nil {
+		sl.mu.Unlock()
+		return msg, 0, 0, err
+	}
+	msg.Offset, msg.Persisted = off, true
+	delivered, dropped = b.deliverAll(name, msg)
+	sl.mu.Unlock()
+
+	// note: live subscribers may already have it before it's durable (like
+	// reading uncommitted data). The publisher only gets its ack after.
+	if err := sl.log.WaitDurable(off); err != nil {
+		return msg, delivered, dropped, err
+	}
+	return msg, delivered, dropped, nil
+}
+
+// deliverAll hands msg to the ring buffer and every matching subscription.
+// needs b.mu held (read is enough).
+func (b *Broker) deliverAll(name string, msg Message) (delivered, dropped int) {
 	if b.opts.ReplaySize > 0 {
 		r, ok := b.history.Load(name)
 		if !ok {
@@ -259,7 +425,7 @@ func (b *Broker) Publish(name string, data []byte) (msg Message, delivered, drop
 			dropped += dr
 		}
 	}
-	return msg, delivered, dropped, nil
+	return delivered, dropped
 }
 
 // retireTopic removes a topic and keeps its counts. needs b.mu held for writing,
@@ -355,7 +521,7 @@ func (b *Broker) Topics() []TopicInfo {
 	return out
 }
 
-// Close ends all subscriptions.
+// Close ends all subscriptions and closes (and syncs) the logs.
 func (b *Broker) Close() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -363,6 +529,11 @@ func (b *Broker) Close() {
 		return
 	}
 	b.closed = true
+	// no publish can be running, they all hold b.mu for reading
+	b.logs.Range(func(_, v any) bool {
+		_ = v.(*subjectLog).log.Close()
+		return true
+	})
 	for _, m := range []map[string]*topic{b.topics, b.patterns} {
 		for name, t := range m {
 			t.mu.Lock()

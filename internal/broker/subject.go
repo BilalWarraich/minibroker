@@ -15,7 +15,28 @@ import (
 var (
 	ErrBadPattern    = errors.New("bad subscription pattern")
 	ErrWildcardInPub = errors.New("can't publish to a subject with wildcards")
+	ErrBadSubject    = errors.New("bad subject: dot separated tokens of letters, digits, - and _ (max 255 chars)")
 )
+
+// validSubject is for exact subjects. With persistence a subject becomes a
+// directory name, so this is also what stops "../../etc" from escaping the
+// data dir: no slashes, and no token can be "." or "..".
+func validSubject(s string) bool {
+	if s == "" || len(s) > 255 {
+		return false
+	}
+	for _, tok := range strings.Split(s, ".") {
+		if tok == "" {
+			return false
+		}
+		for _, c := range tok {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 func isPattern(s string) bool {
 	return strings.ContainsAny(s, "*>")
