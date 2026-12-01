@@ -21,6 +21,9 @@ message PublishResponse {
   uint64 id = 1;
   int32 delivered = 2;
   int32 dropped = 3;
+  // position in the subject's on-disk log (only when the broker has -data-dir)
+  uint64 offset = 4;
+  bool persisted = 5;
 }
 
 message SubscribeRequest {
@@ -28,6 +31,9 @@ message SubscribeRequest {
   string topic = 1;
   // start with up to this many recent messages (needs -replay-size on the server)
   uint32 replay_last = 2;
+  // read the subject's log from this offset, then continue live. Needs an exact
+  // subject and a broker with -data-dir. Unset = live only.
+  optional uint64 from_offset = 3;
 }
 
 message Message {
@@ -35,8 +41,10 @@ message Message {
   string topic = 2;
   bytes data = 3;
   int64 published_at_unix_ms = 4;
-  // true for messages sent because of replay_last, not live
+  // true for messages that came from history (replay_last or from_offset), not live
   bool replayed = 5;
+  uint64 offset = 6;
+  bool persisted = 7;
 }
 
 message ListTopicsRequest {}

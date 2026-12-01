@@ -28,8 +28,9 @@ func main() {
 	addr := flag.String("addr", "localhost:50051", "broker address")
 	useTLS := flag.Bool("tls", false, "use tls for hosted brokers, e.g. something.run.app:443")
 	replay := flag.Uint("replay", 0, "sub: start with up to N recent messages")
+	from := flag.Int64("from", -1, "sub: read the subject's log from this offset, then live (broker needs -data-dir)")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: mbctl [-addr host:port] pub <topic> <msg> | [-replay N] sub <topic> | topics")
+		fmt.Fprintln(os.Stderr, "usage: mbctl [-addr host:port] pub <topic> <msg> | [-replay N | -from OFFSET] sub <topic> | topics")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -69,14 +70,23 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("published #%d (delivered=%d dropped=%d)\n", resp.Id, resp.Delivered, resp.Dropped)
+		if resp.Persisted {
+			fmt.Printf("published at offset %d (delivered=%d dropped=%d)\n", resp.Offset, resp.Delivered, resp.Dropped)
+		} else {
+			fmt.Printf("published #%d (delivered=%d dropped=%d)\n", resp.Id, resp.Delivered, resp.Dropped)
+		}
 
 	case "sub":
 		if len(args) < 2 {
 			flag.Usage()
 			os.Exit(2)
 		}
-		stream, err := client.Subscribe(ctx, &brokerpb.SubscribeRequest{Topic: args[1], ReplayLast: uint32(*replay)})
+		req := &brokerpb.SubscribeRequest{Topic: args[1], ReplayLast: uint32(*replay)}
+		if *from >= 0 {
+			off := uint64(*from)
+			req.FromOffset = &off
+		}
+		stream, err := client.Subscribe(ctx, req)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -93,7 +103,11 @@ func main() {
 			if m.Replayed {
 				tag = " (replay)"
 			}
-			fmt.Printf("[%s] #%d %s: %s%s\n", ts, m.Id, m.Topic, m.Data, tag)
+			id := fmt.Sprintf("#%d", m.Id)
+			if m.Persisted {
+				id = fmt.Sprintf("@%d", m.Offset)
+			}
+			fmt.Printf("[%s] %s %s: %s%s\n", ts, id, m.Topic, m.Data, tag)
 		}
 
 	case "topics":

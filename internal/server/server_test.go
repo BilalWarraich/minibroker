@@ -156,3 +156,58 @@ func TestSubscribeReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestSubscribeFromOffset(t *testing.T) {
+	b := broker.New(broker.Options{DataDir: t.TempDir()})
+	t.Cleanup(b.Close)
+	c := startServer(t, b, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	for _, d := range []string{"a", "b", "c"} {
+		resp, err := c.Publish(ctx, &brokerpb.PublishRequest{Topic: "events", Data: []byte(d)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !resp.Persisted {
+			t.Fatal("expected a persisted publish")
+		}
+	}
+
+	from := uint64(1)
+	stream, err := c.Subscribe(ctx, &brokerpb.SubscribeRequest{Topic: "events", FromOffset: &from})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"b", "c"} {
+		m, err := stream.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(m.Data) != want || m.Offset != uint64(i+1) || !m.Replayed {
+			t.Fatalf("got %q offset=%d replayed=%v", m.Data, m.Offset, m.Replayed)
+		}
+	}
+
+	// then live
+	waitForSubs(t, c, "events", 1)
+	c.Publish(ctx, &brokerpb.PublishRequest{Topic: "events", Data: []byte("d")})
+	m, err := stream.Recv()
+	if err != nil || string(m.Data) != "d" || m.Offset != 3 || m.Replayed {
+		t.Fatalf("live: %+v %v", m, err)
+	}
+}
+
+func TestSubscribeFromErrors(t *testing.T) {
+	c := startServer(t, broker.New(broker.Options{}), "") // no data dir
+	from := uint64(0)
+	stream, _ := c.Subscribe(context.Background(), &brokerpb.SubscribeRequest{Topic: "x", FromOffset: &from})
+	if _, err := stream.Recv(); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("no data dir: got %v", err)
+	}
+
+	_, err := c.Publish(context.Background(), &brokerpb.PublishRequest{Topic: "../etc", Data: []byte("x")})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("bad subject: got %v", err)
+	}
+}

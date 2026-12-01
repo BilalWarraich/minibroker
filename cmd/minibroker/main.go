@@ -14,6 +14,7 @@ import (
 
 	"github.com/BilalWarraich/minibroker/gen/brokerpb"
 	"github.com/BilalWarraich/minibroker/internal/broker"
+	"github.com/BilalWarraich/minibroker/internal/commitlog"
 	"github.com/BilalWarraich/minibroker/internal/metrics"
 	"github.com/BilalWarraich/minibroker/internal/server"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -29,7 +30,16 @@ func main() {
 	maxDrops := flag.Int("max-drops", 100, "kick a subscriber after this many dropped messages in a row")
 	replaySize := flag.Int("replay-size", 0, "keep this many recent messages per subject for replay (0 = off)")
 	metricsAddr := flag.String("metrics-addr", ":9090", "serve prometheus /metrics here (empty = off)")
+	dataDir := flag.String("data-dir", "", "persist every subject to a commit log in this directory (empty = in memory only)")
+	syncFlag := flag.String("sync", "interval", "with -data-dir: when to fsync, always | interval | never")
+	segmentBytes := flag.Int64("segment-bytes", 16<<20, "with -data-dir: start a new segment file past this size")
+	retentionBytes := flag.Int64("retention-bytes", 0, "with -data-dir: per subject, delete oldest segments past this size (0 = keep all)")
 	flag.Parse()
+
+	syncPolicy, err := commitlog.ParseSyncPolicy(*syncFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	// cloud run (and most hosts) tell us the port through env
 	if port := os.Getenv("PORT"); port != "" {
@@ -43,7 +53,14 @@ func main() {
 		log.Fatal(err)
 	}
 
-	b := broker.New(broker.Options{BufferSize: *buf, MaxDrops: *maxDrops, ReplaySize: *replaySize})
+	b := broker.New(broker.Options{
+		BufferSize: *buf, MaxDrops: *maxDrops, ReplaySize: *replaySize,
+		DataDir: *dataDir,
+		Log:     commitlog.Options{Sync: syncPolicy, SegmentBytes: *segmentBytes, RetentionBytes: *retentionBytes},
+	})
+	if *dataDir != "" {
+		log.Printf("persisting to %s (sync=%s)", *dataDir, syncPolicy)
+	}
 	auth := server.Auth{Token: token}
 
 	gs := grpc.NewServer(
