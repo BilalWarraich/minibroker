@@ -10,6 +10,9 @@ service Broker {
   // or the server kicks it for being too slow.
   rpc Subscribe(SubscribeRequest) returns (stream Message);
   rpc ListTopics(ListTopicsRequest) returns (ListTopicsResponse);
+  // Ack tells the broker a consumer group is done with everything up to and
+  // including offset, so a reconnect starts after it.
+  rpc Ack(AckRequest) returns (AckResponse);
 }
 
 message PublishRequest {
@@ -34,6 +37,20 @@ message SubscribeRequest {
   // read the subject's log from this offset, then continue live. Needs an exact
   // subject and a broker with -data-dir. Unset = live only.
   optional uint64 from_offset = 3;
+  // consumer group: with no from_offset, start where this group last acked
+  // (or the beginning of the log if it never did)
+  string group = 4;
+}
+
+message AckRequest {
+  string group = 1;
+  string topic = 2;
+  uint64 offset = 3;
+}
+
+message AckResponse {
+  // next offset this group will get on reconnect
+  uint64 next = 1;
 }
 
 message Message {

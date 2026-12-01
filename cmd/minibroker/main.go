@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/BilalWarraich/minibroker/internal/broker"
 	"github.com/BilalWarraich/minibroker/internal/commitlog"
 	"github.com/BilalWarraich/minibroker/internal/metrics"
+	"github.com/BilalWarraich/minibroker/internal/offsets"
 	"github.com/BilalWarraich/minibroker/internal/server"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
@@ -67,7 +69,15 @@ func main() {
 		grpc.ChainUnaryInterceptor(server.LoggingUnary, auth.Unary),
 		grpc.ChainStreamInterceptor(server.LoggingStream, auth.Stream),
 	)
-	brokerpb.RegisterBrokerServer(gs, server.New(b))
+	srv := server.New(b)
+	if *dataDir != "" {
+		store, err := offsets.Open(filepath.Join(*dataDir, "consumers"), broker.ValidSubject)
+		if err != nil {
+			log.Fatal(err)
+		}
+		srv.Offsets = store
+	}
+	brokerpb.RegisterBrokerServer(gs, srv)
 
 	hs := health.NewServer()
 	healthpb.RegisterHealthServer(gs, hs)

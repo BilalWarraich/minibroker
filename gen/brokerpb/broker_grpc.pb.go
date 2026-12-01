@@ -22,6 +22,7 @@ const (
 	Broker_Publish_FullMethodName    = "/minibroker.v1.Broker/Publish"
 	Broker_Subscribe_FullMethodName  = "/minibroker.v1.Broker/Subscribe"
 	Broker_ListTopics_FullMethodName = "/minibroker.v1.Broker/ListTopics"
+	Broker_Ack_FullMethodName        = "/minibroker.v1.Broker/Ack"
 )
 
 // BrokerClient is the client API for Broker service.
@@ -33,6 +34,9 @@ type BrokerClient interface {
 	// or the server kicks it for being too slow.
 	Subscribe(ctx context.Context, in *SubscribeRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[Message], error)
 	ListTopics(ctx context.Context, in *ListTopicsRequest, opts ...grpc.CallOption) (*ListTopicsResponse, error)
+	// Ack tells the broker a consumer group is done with everything up to and
+	// including offset, so a reconnect starts after it.
+	Ack(ctx context.Context, in *AckRequest, opts ...grpc.CallOption) (*AckResponse, error)
 }
 
 type brokerClient struct {
@@ -82,6 +86,16 @@ func (c *brokerClient) ListTopics(ctx context.Context, in *ListTopicsRequest, op
 	return out, nil
 }
 
+func (c *brokerClient) Ack(ctx context.Context, in *AckRequest, opts ...grpc.CallOption) (*AckResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AckResponse)
+	err := c.cc.Invoke(ctx, Broker_Ack_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // BrokerServer is the server API for Broker service.
 // All implementations must embed UnimplementedBrokerServer
 // for forward compatibility.
@@ -91,6 +105,9 @@ type BrokerServer interface {
 	// or the server kicks it for being too slow.
 	Subscribe(*SubscribeRequest, grpc.ServerStreamingServer[Message]) error
 	ListTopics(context.Context, *ListTopicsRequest) (*ListTopicsResponse, error)
+	// Ack tells the broker a consumer group is done with everything up to and
+	// including offset, so a reconnect starts after it.
+	Ack(context.Context, *AckRequest) (*AckResponse, error)
 	mustEmbedUnimplementedBrokerServer()
 }
 
@@ -109,6 +126,9 @@ func (UnimplementedBrokerServer) Subscribe(*SubscribeRequest, grpc.ServerStreami
 }
 func (UnimplementedBrokerServer) ListTopics(context.Context, *ListTopicsRequest) (*ListTopicsResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ListTopics not implemented")
+}
+func (UnimplementedBrokerServer) Ack(context.Context, *AckRequest) (*AckResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method Ack not implemented")
 }
 func (UnimplementedBrokerServer) mustEmbedUnimplementedBrokerServer() {}
 func (UnimplementedBrokerServer) testEmbeddedByValue()                {}
@@ -178,6 +198,24 @@ func _Broker_ListTopics_Handler(srv interface{}, ctx context.Context, dec func(i
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Broker_Ack_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AckRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BrokerServer).Ack(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Broker_Ack_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BrokerServer).Ack(ctx, req.(*AckRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Broker_ServiceDesc is the grpc.ServiceDesc for Broker service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -192,6 +230,10 @@ var Broker_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListTopics",
 			Handler:    _Broker_ListTopics_Handler,
+		},
+		{
+			MethodName: "Ack",
+			Handler:    _Broker_Ack_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

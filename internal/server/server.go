@@ -6,6 +6,7 @@ import (
 
 	"github.com/BilalWarraich/minibroker/gen/brokerpb"
 	"github.com/BilalWarraich/minibroker/internal/broker"
+	"github.com/BilalWarraich/minibroker/internal/offsets"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -15,6 +16,8 @@ const maxMsgSize = 256 << 10 // 256kb, this isn't meant for big payloads
 type Server struct {
 	brokerpb.UnimplementedBrokerServer
 	b *broker.Broker
+	// Offsets stores consumer group positions, nil when running in memory
+	Offsets *offsets.Store
 }
 
 func New(b *broker.Broker) *Server {
@@ -55,6 +58,20 @@ func (s *Server) Subscribe(req *brokerpb.SubscribeRequest, stream brokerpb.Broke
 
 	var sub *broker.Subscription
 	var err error
+	if req.GetGroup() != "" && req.FromOffset == nil {
+		// resume where the group left off
+		if s.Offsets == nil {
+			return status.Error(codes.FailedPrecondition, "consumer groups need the broker to run with -data-dir")
+		}
+		next, _, gerr := s.Offsets.Get(req.GetGroup(), req.GetTopic())
+		if errors.Is(gerr, offsets.ErrBadName) {
+			return status.Error(codes.InvalidArgument, gerr.Error())
+		}
+		if gerr != nil {
+			return status.Error(codes.Internal, gerr.Error())
+		}
+		req.FromOffset = &next
+	}
 	if req.FromOffset != nil {
 		// catch up from disk, sending as we read, then go live
 		sub, err = s.b.SubscribeFrom(req.GetTopic(), req.GetFromOffset(), func(m broker.Message) error {
@@ -97,6 +114,25 @@ func (s *Server) Subscribe(req *brokerpb.SubscribeRequest, stream brokerpb.Broke
 			}
 		}
 	}
+}
+
+func (s *Server) Ack(ctx context.Context, req *brokerpb.AckRequest) (*brokerpb.AckResponse, error) {
+	if s.Offsets == nil {
+		return nil, status.Error(codes.FailedPrecondition, "consumer groups need the broker to run with -data-dir")
+	}
+	next := req.GetOffset() + 1
+	err := s.Offsets.Commit(req.GetGroup(), req.GetTopic(), next)
+	if errors.Is(err, offsets.ErrBadName) {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	cur, _, err := s.Offsets.Get(req.GetGroup(), req.GetTopic())
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &brokerpb.AckResponse{Next: cur}, nil
 }
 
 func (s *Server) ListTopics(ctx context.Context, _ *brokerpb.ListTopicsRequest) (*brokerpb.ListTopicsResponse, error) {

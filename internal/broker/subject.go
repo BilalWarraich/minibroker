@@ -18,6 +18,10 @@ var (
 	ErrBadSubject    = errors.New("bad subject: dot separated tokens of letters, digits, - and _ (max 255 chars)")
 )
 
+// ValidSubject is validSubject for other packages (consumer group names follow
+// the same rules since they also end up as directory names).
+func ValidSubject(s string) bool { return validSubject(s) }
+
 // validSubject is for exact subjects. With persistence a subject becomes a
 // directory name, so this is also what stops "../../etc" from escaping the
 // data dir: no slashes, and no token can be "." or "..".

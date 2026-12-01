@@ -2,12 +2,15 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/BilalWarraich/minibroker/gen/brokerpb"
 	"github.com/BilalWarraich/minibroker/internal/broker"
+	"github.com/BilalWarraich/minibroker/internal/offsets"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -209,5 +212,72 @@ func TestSubscribeFromErrors(t *testing.T) {
 	_, err := c.Publish(context.Background(), &brokerpb.PublishRequest{Topic: "../etc", Data: []byte("x")})
 	if status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("bad subject: got %v", err)
+	}
+}
+
+// at-least-once: whatever a group received but didn't ack comes back on reconnect
+func TestConsumerGroupResumesAfterLastAck(t *testing.T) {
+	dir := t.TempDir()
+	b := broker.New(broker.Options{DataDir: dir})
+	t.Cleanup(b.Close)
+	lis := bufconn.Listen(1 << 20)
+	gs := grpc.NewServer()
+	srv := New(b)
+	store, err := offsets.Open(filepath.Join(dir, "consumers"), broker.ValidSubject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Offsets = store
+	brokerpb.RegisterBrokerServer(gs, srv)
+	go gs.Serve(lis)
+	t.Cleanup(gs.Stop)
+	conn, _ := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	t.Cleanup(func() { conn.Close() })
+	c := brokerpb.NewBrokerClient(conn)
+
+	for i := 0; i < 5; i++ {
+		c.Publish(context.Background(), &brokerpb.PublishRequest{Topic: "jobs", Data: []byte{byte('0' + i)}})
+	}
+
+	consume := func(n int, ackUpTo int64) []uint64 {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel() // the "crash": stream just goes away
+		stream, err := c.Subscribe(ctx, &brokerpb.SubscribeRequest{Topic: "jobs", Group: "workers"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []uint64
+		for len(got) < n {
+			m, err := stream.Recv()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, m.Offset)
+			if int64(m.Offset) <= ackUpTo {
+				if _, err := c.Ack(context.Background(), &brokerpb.AckRequest{Group: "workers", Topic: "jobs", Offset: m.Offset}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		return got
+	}
+
+	first := consume(5, 2) // gets 0..4, only acks 0..2
+	if fmt.Sprint(first) != "[0 1 2 3 4]" {
+		t.Fatalf("first run got %v", first)
+	}
+	second := consume(2, 4) // reconnect: 3 and 4 again
+	if fmt.Sprint(second) != "[3 4]" {
+		t.Fatalf("after reconnect got %v, want [3 4]", second)
+	}
+}
+
+func TestAckNeedsDataDir(t *testing.T) {
+	c := startServer(t, broker.New(broker.Options{}), "")
+	_, err := c.Ack(context.Background(), &brokerpb.AckRequest{Group: "g", Topic: "t", Offset: 1})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("got %v", err)
 	}
 }

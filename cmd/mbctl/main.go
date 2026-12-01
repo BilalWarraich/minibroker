@@ -29,8 +29,9 @@ func main() {
 	useTLS := flag.Bool("tls", false, "use tls for hosted brokers, e.g. something.run.app:443")
 	replay := flag.Uint("replay", 0, "sub: start with up to N recent messages")
 	from := flag.Int64("from", -1, "sub: read the subject's log from this offset, then live (broker needs -data-dir)")
+	group := flag.String("group", "", "sub: consumer group, resumes where the group last acked and acks each message after printing it")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: mbctl [-addr host:port] pub <topic> <msg> | [-replay N | -from OFFSET] sub <topic> | topics")
+		fmt.Fprintln(os.Stderr, "usage: mbctl [-addr host:port] pub <topic> <msg> | [-replay N | -from OFFSET | -group NAME] sub <topic> | topics")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -81,7 +82,7 @@ func main() {
 			flag.Usage()
 			os.Exit(2)
 		}
-		req := &brokerpb.SubscribeRequest{Topic: args[1], ReplayLast: uint32(*replay)}
+		req := &brokerpb.SubscribeRequest{Topic: args[1], ReplayLast: uint32(*replay), Group: *group}
 		if *from >= 0 {
 			off := uint64(*from)
 			req.FromOffset = &off
@@ -108,6 +109,13 @@ func main() {
 				id = fmt.Sprintf("@%d", m.Offset)
 			}
 			fmt.Printf("[%s] %s %s: %s%s\n", ts, id, m.Topic, m.Data, tag)
+			// "processing" here is printing it; only ack after that's done, so a
+			// crash in between means redelivery, not a lost message (at-least-once)
+			if *group != "" && m.Persisted {
+				if _, err := client.Ack(ctx, &brokerpb.AckRequest{Group: *group, Topic: m.Topic, Offset: m.Offset}); err != nil {
+					log.Fatal(err)
+				}
+			}
 		}
 
 	case "topics":
