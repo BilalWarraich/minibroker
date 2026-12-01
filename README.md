@@ -2,10 +2,18 @@
 
 [![ci](https://github.com/BilalWarraich/minibroker/actions/workflows/ci.yml/badge.svg)](https://github.com/BilalWarraich/minibroker/actions/workflows/ci.yml)
 
-A tiny pub/sub message broker over gRPC. Not trying to compete with NATS or Kafka,
-I just wanted to understand how fan-out and backpressure work by building one.
+A small message broker in Go with its own disk-backed commit log. Not trying to compete
+with Kafka or NATS, I wanted to understand what's underneath them by building the pieces:
+an append-only segmented log with checksums and crash recovery, fsync policies and group
+commit, offset-based consumers with durable acks, plus the in-memory side (fan-out,
+backpressure, sharded locks) over gRPC streaming.
 
-Publishers send messages to a topic, subscribers get them through a gRPC server stream.
+Publishers send messages to a subject, subscribers get them through a gRPC server stream,
+either live or starting from any offset in the log.
+
+- [Storage: the commit log](#storage-the-commit-log) — on-disk format, recovery, fsync, group commit, what's guaranteed
+- [How it works](#how-it-works) — fan-out, backpressure, wildcards, replay
+- [Performance](#performance) — benchmarks for the log and the broker
 
 ![demo](docs/demo.gif)
 
@@ -18,6 +26,109 @@ ctrl+c the broker shuts down gracefully and tells the remaining subscriber why.*
                                       ├──► sub chan (buffered) ──► Subscribe stream ──► client B
                                       └──► sub chan (full!)    ──► dropped, kicked after N in a row
 ```
+
+## Storage: the commit log
+
+Run the broker with `-data-dir` and every subject gets its own append-only log on disk
+(`internal/commitlog`, no grpc or broker code in it). Without `-data-dir` everything stays in
+memory like before.
+
+```
+data/
+  topics/
+    orders.created/
+      00000000000000000000.log   records 0..N
+      00000000000000000000.idx   4 bytes per record: byte position in .log
+      00000000000000004096.log   next segment starts at offset 4096
+      00000000000000004096.idx
+  consumers/
+    billing/orders.created       8 bytes: next offset for group "billing"
+```
+
+**Record format** (big endian, 24 byte header):
+
+```
+| crc32c | length | offset | unix nanos | payload ... |
+    4        4        8          8
+```
+
+The crc covers everything after it, so a torn or flipped-bit record is caught on read and on
+recovery. A segment is named after its first offset and sealed (fsynced) once it passes
+`-segment-bytes`, then `-retention-bytes` deletes the oldest segments of a subject.
+
+**Recovery.** On startup the last segment is scanned record by record; the first one with a
+short read, an impossible length, a wrong offset or a bad crc marks the end of the valid data
+and everything after it is truncated (that's what a crash in the middle of a write leaves).
+Its index is rebuilt from the log, so the active index never needs fsyncing. Sealed segments
+trust their index for a fast start, but every read still checks the crc, and corruption in the
+middle of the log is an error, never silently cut off.
+
+**fsync policies** (`-sync`), 256 byte records, one writer, ext4:
+
+| policy | what a crash can lose | append | throughput |
+|---|---|---|---|
+| `never` | process crash: nothing, power cut: whatever the OS hadn't flushed | ~1.6 µs | ~155 MB/s |
+| `interval` (default, every 100ms) | process crash: nothing, power cut: up to ~100ms | ~1.7 µs | ~150 MB/s |
+| `always` | nothing that was acknowledged | ~500 µs | ~0.5 MB/s |
+
+Waiting for the disk is ~300x slower, which is the whole durability trade-off in one table.
+
+**Group commit.** With `sync=always` an append writes its record under the log's lock, then
+waits for the disk *without* holding it. Whoever finds no fsync running starts one that covers
+everything written so far, everyone arriving meanwhile waits for the next one. Same guarantee
+(an append only returns once it's on disk), but concurrent writers share fsyncs:
+
+| `sync=always`, 256 byte records | before | group commit |
+|---|---|---|
+| 32 goroutines appending to one log | ~450 µs/append | ~45 µs/append (~10x) |
+| 1 goroutine | ~500 µs | ~500 µs (nothing to batch) |
+
+**fsync failure.** If an fsync ever fails the log refuses all further writes. After a failed
+fsync Linux may already have dropped the dirty pages, so retrying and reporting success could
+lie about data that's gone (postgres learned this in 2018, "fsyncgate"). Tested with an
+injected `EIO`.
+
+**Consumers.** `Subscribe` with `from_offset` reads the subject's log from there and then
+switches to live. Catching up happens without any lock; at the end the reader takes the
+broker's write lock (every publish holds the read lock while it writes and delivers) and checks
+again, so the switch to live has no gap and no duplicate. With a consumer `group` and no
+offset it starts where the group last acked. `Ack` stores the group's position by writing a temp
+file, fsyncing it, renaming it over the old one and fsyncing the directory, so a crash leaves the
+old value or the new one, never half a file. Process, then ack: that's **at-least-once**.
+
+```
+minibroker -data-dir ./data -sync always
+mbctl pub orders.created "order 1"           # -> published at offset 0
+mbctl -from 0 sub orders.created             # everything from offset 0, then live
+mbctl -group billing sub orders.created      # resumes after the group's last ack
+```
+
+**What's guaranteed and how it's tested**
+
+| guarantee | test |
+|---|---|
+| with `sync=always`, an acknowledged publish survives `kill -9` of the broker | `e2e/TestKill9KeepsAckedMessages` builds the real binary, kills it mid-publish from 4 goroutines, restarts, reads everything back |
+| an acknowledged append survives `kill -9` of the writing process | `commitlog/TestCrashRecovery` (child process, killed at random points, 3 rounds) |
+| a torn tail (partial header, partial payload, garbage) is truncated and appends continue cleanly | `TestTornTailIsTruncated` |
+| a flipped bit is detected (truncated at the tail, `ErrCorrupt` in a sealed segment) | `TestCorruptLastRecordIsTruncated`, `TestCorruptSealedSegmentFailsRead` |
+| `sync=always` never returns before its record is durable, also under group commit | `TestGroupCommitConcurrent` |
+| a failed fsync stops all writes | `TestFsyncFailureStopsWrites` |
+| subscribing from an offset while publishers keep going: every offset exactly once, in order | `TestSubscribeFromNoGapsNoDupes` |
+| live subscribers see a subject's offsets in order with concurrent publishers | `TestLiveOffsetsInOrder` |
+| un-acked messages come back to the group after a reconnect | `server/TestConsumerGroupResumesAfterLastAck` |
+| subjects can't escape the data dir (`../../etc`) | `TestBadSubjectsRejected` |
+
+**Limits, honestly:**
+- `kill -9` can't produce a torn write (each record is a single `write`), only a power cut or
+  kernel crash can. That path is tested by writing torn data directly, not by pulling a plug.
+- Single node, no replication. A dead disk is lost data.
+- Live subscribers can get a message before it's fsynced (the publisher's ack waits, delivery
+  doesn't). Kafka avoids that with a high watermark; here it's documented, not solved.
+- Offsets work on exact subjects. Wildcard subscriptions are live (plus the in-memory replay).
+- Every `Ack` is an fsync. Real systems batch commits (e.g. every second), trading a few
+  redeliveries after a crash for throughput.
+- The index is dense (4 bytes per record) and read into memory. Kafka uses a sparse,
+  mmapped index instead.
 
 ## How it works
 
@@ -71,7 +182,7 @@ Also has:
 - grpc health service and reflection, so `grpcurl` works
 - tests using `bufconn` (no real network needed)
 
-No persistence, no acks, at-most-once delivery. Messages published to a topic with no subscribers are just gone.
+In memory (no `-data-dir`) delivery is at-most-once: a message published to a subject with no subscribers is just gone. With `-data-dir` see [Storage](#storage-the-commit-log).
 
 ## Metrics
 
@@ -131,6 +242,15 @@ go run ./cmd/mbctl pub chat hello there
 go run ./cmd/mbctl topics
 ```
 
+With persistence (see [Storage](#storage-the-commit-log)):
+
+```
+go run ./cmd/minibroker -data-dir ./data -sync always
+go run ./cmd/mbctl pub orders.created hello
+go run ./cmd/mbctl -from 0 sub orders.created
+go run ./cmd/mbctl -group billing sub orders.created
+```
+
 With auth:
 
 ```
@@ -143,6 +263,9 @@ Or with docker (the image has both binaries):
 ```
 docker build -t minibroker .
 docker run -p 50051:50051 -p 9090:9090 minibroker -replay-size 20
+
+# persistent, data kept in a named volume
+docker run -p 50051:50051 -v mbdata:/data minibroker -data-dir /data
 ```
 
 grpcurl:
@@ -152,7 +275,11 @@ grpcurl -plaintext -d '{"topic":"chat","data":"aGk="}' localhost:50051 minibroke
 grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
 ```
 
-Flags: `-addr` (`:50051`), `-buffer` per-subscriber buffer (64), `-max-drops` (100), `-replay-size` (0 = off), `-metrics-addr` (`:9090`).
+Flags: `-addr` (`:50051`), `-buffer` per-subscriber buffer (64), `-max-drops` (100), `-replay-size` (0 = off),
+`-metrics-addr` (`:9090`), `-data-dir` (empty = in memory), `-sync` (`always` / `interval` / `never`),
+`-segment-bytes` (16MB), `-retention-bytes` (per subject, 0 = keep all).
+
+`mbctl` flags: `-addr`, `-tls`, `-replay N`, `-from OFFSET`, `-group NAME`.
 
 ## Deploying
 
@@ -180,7 +307,9 @@ Things that matter here:
 - it reads `PORT` (Cloud Run sets 8080), so no `-addr` needed.
 - `--timeout 3600`: Cloud Run cuts any request after the timeout, and a `Subscribe` stream is one
   long request. Default is 5 min, max is 60, so subscribers have to reconnect at least hourly.
-- `--max-instances 1`: everything is in memory, two instances would be two separate brokers.
+- `--max-instances 1`: one broker owns the data, two instances would be two separate brokers.
+- Cloud Run's filesystem is in memory and gone on restart, so `-data-dir` there needs a mounted
+  volume (Cloud Storage FUSE is slow for fsync-heavy logs, a VM with a real disk suits this better).
   (And scaling to zero loses the replay buffer, fine for a demo.)
 - Cloud Run only exposes one port, so the metrics server is turned off with `-metrics-addr=`.
 - set `MINIBROKER_TOKEN`, it's public otherwise.
@@ -207,12 +336,18 @@ make proto
 ## Tests
 
 ```
-make test
+make test                                              # everything, with -race
+go test -run Crash -v ./internal/commitlog/             # kill -9 a writer, check every acked record
+go test -v ./e2e/                                       # build the broker, kill -9 it mid-publish
+go test -run xxx -bench . ./internal/commitlog/         # fsync policies, group commit
 ```
 
 ## Maybe later
 
+- replication: a follower that tails the leader's log by offset (the log format already makes this simple)
+- only deliver records to subscribers once they're durable (a high watermark)
+- sparse, mmapped index instead of a dense in-memory one
+- batch consumer acks
 - a trie for wildcard subscriptions instead of checking every pattern on each publish
 - copy-on-write subscriber lists so a single hot topic scales across cores
-- persistence + acks for at-least-once delivery (right now it's at-most-once)
 
