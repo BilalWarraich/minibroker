@@ -46,6 +46,9 @@ var (
 	ErrCorrupt    = errors.New("commitlog: corrupt record")
 	ErrTooBig     = errors.New("commitlog: record too big")
 	ErrClosed     = errors.New("commitlog: closed")
+	// ErrWrongOffset is what a follower gets when a replicated record isn't
+	// the very next one: a gap or a duplicate. The log never accepts either.
+	ErrWrongOffset = errors.New("commitlog: record is not the next offset")
 )
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
@@ -393,6 +396,23 @@ func (l *Log) Write(data []byte, t time.Time) (uint64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.appendLocked(data, t)
+}
+
+// WriteAtOffset is Write for a follower copying another log: the record must
+// land at exactly off, which has to be this log's next offset. That's what
+// keeps a follower's offsets identical to the leader's, a gap or a duplicate
+// is refused instead of quietly shifting every offset after it.
+func (l *Log) WriteAtOffset(off uint64, data []byte, t time.Time) error {
+	if len(data) > MaxRecordSize {
+		return ErrTooBig
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if next := l.active().next(); off != next {
+		return fmt.Errorf("%w: got %d, next is %d", ErrWrongOffset, off, next)
+	}
+	_, err := l.appendLocked(data, t)
+	return err
 }
 
 // WaitDurable blocks until off is on disk. Only SyncAlways waits; with the

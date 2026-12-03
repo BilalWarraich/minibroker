@@ -23,6 +23,7 @@ const (
 	Broker_Subscribe_FullMethodName  = "/minibroker.v1.Broker/Subscribe"
 	Broker_ListTopics_FullMethodName = "/minibroker.v1.Broker/ListTopics"
 	Broker_Ack_FullMethodName        = "/minibroker.v1.Broker/Ack"
+	Broker_Replicate_FullMethodName  = "/minibroker.v1.Broker/Replicate"
 )
 
 // BrokerClient is the client API for Broker service.
@@ -37,6 +38,9 @@ type BrokerClient interface {
 	// Ack tells the broker a consumer group is done with everything up to and
 	// including offset, so a reconnect starts after it.
 	Ack(ctx context.Context, in *AckRequest, opts ...grpc.CallOption) (*AckResponse, error)
+	// Replicate streams a subject's log to a follower from from_offset on, every
+	// offset exactly once and in order, then keeps going live.
+	Replicate(ctx context.Context, in *ReplicateRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[Record], error)
 }
 
 type brokerClient struct {
@@ -96,6 +100,25 @@ func (c *brokerClient) Ack(ctx context.Context, in *AckRequest, opts ...grpc.Cal
 	return out, nil
 }
 
+func (c *brokerClient) Replicate(ctx context.Context, in *ReplicateRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[Record], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Broker_ServiceDesc.Streams[1], Broker_Replicate_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ReplicateRequest, Record]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Broker_ReplicateClient = grpc.ServerStreamingClient[Record]
+
 // BrokerServer is the server API for Broker service.
 // All implementations must embed UnimplementedBrokerServer
 // for forward compatibility.
@@ -108,6 +131,9 @@ type BrokerServer interface {
 	// Ack tells the broker a consumer group is done with everything up to and
 	// including offset, so a reconnect starts after it.
 	Ack(context.Context, *AckRequest) (*AckResponse, error)
+	// Replicate streams a subject's log to a follower from from_offset on, every
+	// offset exactly once and in order, then keeps going live.
+	Replicate(*ReplicateRequest, grpc.ServerStreamingServer[Record]) error
 	mustEmbedUnimplementedBrokerServer()
 }
 
@@ -129,6 +155,9 @@ func (UnimplementedBrokerServer) ListTopics(context.Context, *ListTopicsRequest)
 }
 func (UnimplementedBrokerServer) Ack(context.Context, *AckRequest) (*AckResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Ack not implemented")
+}
+func (UnimplementedBrokerServer) Replicate(*ReplicateRequest, grpc.ServerStreamingServer[Record]) error {
+	return status.Errorf(codes.Unimplemented, "method Replicate not implemented")
 }
 func (UnimplementedBrokerServer) mustEmbedUnimplementedBrokerServer() {}
 func (UnimplementedBrokerServer) testEmbeddedByValue()                {}
@@ -216,6 +245,17 @@ func _Broker_Ack_Handler(srv interface{}, ctx context.Context, dec func(interfac
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Broker_Replicate_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ReplicateRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(BrokerServer).Replicate(m, &grpc.GenericServerStream[ReplicateRequest, Record]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Broker_ReplicateServer = grpc.ServerStreamingServer[Record]
+
 // Broker_ServiceDesc is the grpc.ServiceDesc for Broker service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -240,6 +280,11 @@ var Broker_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "Subscribe",
 			Handler:       _Broker_Subscribe_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "Replicate",
+			Handler:       _Broker_Replicate_Handler,
 			ServerStreams: true,
 		},
 	},

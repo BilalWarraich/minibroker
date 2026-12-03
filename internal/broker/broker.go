@@ -402,6 +402,75 @@ func (b *Broker) Publish(name string, data []byte) (msg Message, delivered, drop
 	return msg, delivered, dropped, nil
 }
 
+// ApplyReplicated is Publish for a follower: the record already has an offset
+// and a time from the leader, and it has to land at exactly that offset
+// (commitlog.ErrWrongOffset otherwise). Local subscribers get it like any
+// other message.
+func (b *Broker) ApplyReplicated(name string, off uint64, t time.Time, data []byte) error {
+	if b.opts.DataDir == "" {
+		return ErrNotPersistent
+	}
+	if !validSubject(name) {
+		return ErrBadSubject
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return ErrClosed
+	}
+	sl, err := b.subjectLog(name)
+	if err != nil {
+		return err
+	}
+
+	sl.mu.Lock()
+	if err := sl.log.WriteAtOffset(off, data, t); err != nil {
+		sl.mu.Unlock()
+		return err
+	}
+	msg := Message{
+		ID: b.nextMsgID.Add(1), Topic: name, Data: data, PublishedAt: t,
+		Offset: off, Persisted: true,
+	}
+	b.deliverAll(name, msg)
+	sl.mu.Unlock()
+	return sl.log.WaitDurable(off)
+}
+
+// NextOffset is the offset the next record on this subject will get.
+func (b *Broker) NextOffset(name string) (uint64, error) {
+	if b.opts.DataDir == "" {
+		return 0, ErrNotPersistent
+	}
+	if !validSubject(name) {
+		return 0, ErrBadSubject
+	}
+	sl, err := b.subjectLog(name)
+	if err != nil {
+		return 0, err
+	}
+	return sl.log.NextOffset(), nil
+}
+
+// ReadLog reads one record of a subject's log.
+func (b *Broker) ReadLog(name string, off uint64) (Message, error) {
+	if b.opts.DataDir == "" {
+		return Message{}, ErrNotPersistent
+	}
+	if !validSubject(name) {
+		return Message{}, ErrBadSubject
+	}
+	sl, err := b.subjectLog(name)
+	if err != nil {
+		return Message{}, err
+	}
+	r, err := sl.log.Read(off)
+	if err != nil {
+		return Message{}, err
+	}
+	return Message{Topic: name, Data: r.Data, PublishedAt: r.Time, Offset: r.Offset, Persisted: true}, nil
+}
+
 // deliverAll hands msg to the ring buffer and every matching subscription.
 // needs b.mu held (read is enough).
 func (b *Broker) deliverAll(name string, msg Message) (delivered, dropped int) {

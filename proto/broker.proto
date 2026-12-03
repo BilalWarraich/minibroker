@@ -13,6 +13,21 @@ service Broker {
   // Ack tells the broker a consumer group is done with everything up to and
   // including offset, so a reconnect starts after it.
   rpc Ack(AckRequest) returns (AckResponse);
+  // Replicate streams a subject's log to a follower from from_offset on, every
+  // offset exactly once and in order, then keeps going live.
+  rpc Replicate(ReplicateRequest) returns (stream Record);
+}
+
+message ReplicateRequest {
+  string topic = 1;
+  uint64 from_offset = 2;
+}
+
+// a raw log record, the same offset and time it has on the leader
+message Record {
+  uint64 offset = 1;
+  int64 time_unix_nano = 2;
+  bytes data = 3;
 }
 
 message PublishRequest {

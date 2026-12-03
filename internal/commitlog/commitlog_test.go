@@ -419,3 +419,24 @@ func TestFsyncFailureStopsWrites(t *testing.T) {
 		t.Fatalf("after a failed fsync writes must be refused, got %v", err)
 	}
 }
+
+func TestWriteAtOffset(t *testing.T) {
+	l := mustOpen(t, t.TempDir(), Options{})
+	ts := time.Unix(1700000000, 42)
+	for off := uint64(0); off < 3; off++ {
+		if err := l.WriteAtOffset(off, []byte(fmt.Sprintf("msg-%d", off)), ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// a gap and a duplicate are both refused
+	for _, bad := range []uint64{5, 1} {
+		if err := l.WriteAtOffset(bad, []byte("x"), ts); !errors.Is(err, ErrWrongOffset) {
+			t.Fatalf("WriteAtOffset(%d) = %v, want ErrWrongOffset", bad, err)
+		}
+	}
+	checkAll(t, l, 0, 3)
+	// the timestamp is kept as given, so a follower's copy matches the leader's exactly
+	if r, _ := l.Read(1); !r.Time.Equal(ts) {
+		t.Fatalf("time = %v, want %v", r.Time, ts)
+	}
+}
