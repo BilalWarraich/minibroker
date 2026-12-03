@@ -130,6 +130,33 @@ mbctl -group billing sub orders.created      # resumes after the group's last ac
 - The index is dense (4 bytes per record) and read into memory. Kafka uses a sparse,
   mmapped index instead.
 
+## Replication (in progress)
+
+A broker started with `-follow <leader>` copies the leader's subject logs, record by record, with
+the **same offsets and timestamps**, so the follower's segment files end up byte-for-byte identical.
+
+```
+minibroker -data-dir ./leader                                   # leader on :50051
+minibroker -addr :50052 -data-dir ./follower \
+           -follow localhost:50051 -follow-topics orders.created   # follower
+mbctl -addr localhost:50052 -from 0 sub orders.created          # read from the follower
+```
+
+- The leader's `Replicate` stream sends a subject from the follower's offset on, catch-up from
+  disk then live. Live delivery drops messages for a slow reader, so after every live message the
+  leader also sends whatever else is already in the log, and the follower never sees a hole
+  (`TestReplicateStreamHasNoGaps` runs with a 1-message buffer: ~1980 of 2000 live messages
+  dropped, all filled from disk).
+- The follower writes with `WriteAtOffset`, which refuses anything that isn't exactly its next
+  offset, so a gap or a duplicate is an error, never a quietly shifted log.
+- Every (re)connect starts at the follower's local next offset: restart it, kill it, drop the
+  connection, it carries on where it was (`TestFollowerResumesAfterRestart`).
+- Local subscribers on the follower get replicated messages with the leader's offsets.
+
+Not done yet: subjects have to be listed (`-follow-topics`), the follower still accepts publishes
+of its own (don't), and replication is asynchronous, so the leader acks before the follower has
+it. Discovery, a read-only follower, `acks=all` and failover are the next steps.
+
 ## How it works
 
 - Each subscriber gets its own buffered channel. Each `Subscribe` RPC runs in its own goroutine
@@ -277,7 +304,8 @@ grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
 
 Flags: `-addr` (`:50051`), `-buffer` per-subscriber buffer (64), `-max-drops` (100), `-replay-size` (0 = off),
 `-metrics-addr` (`:9090`), `-data-dir` (empty = in memory), `-sync` (`always` / `interval` / `never`),
-`-segment-bytes` (16MB), `-retention-bytes` (per subject, 0 = keep all).
+`-segment-bytes` (16MB), `-retention-bytes` (per subject, 0 = keep all),
+`-follow` (leader address), `-follow-topics` (comma separated), `-follow-tls`.
 
 `mbctl` flags: `-addr`, `-tls`, `-replay N`, `-from OFFSET`, `-group NAME`.
 
@@ -344,7 +372,6 @@ go test -run xxx -bench . ./internal/commitlog/         # fsync policies, group 
 
 ## Maybe later
 
-- replication: a follower that tails the leader's log by offset (the log format already makes this simple)
 - only deliver records to subscribers once they're durable (a high watermark)
 - sparse, mmapped index instead of a dense in-memory one
 - batch consumer acks

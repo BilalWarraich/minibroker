@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"log"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -18,9 +20,12 @@ import (
 	"github.com/BilalWarraich/minibroker/internal/commitlog"
 	"github.com/BilalWarraich/minibroker/internal/metrics"
 	"github.com/BilalWarraich/minibroker/internal/offsets"
+	"github.com/BilalWarraich/minibroker/internal/replication"
 	"github.com/BilalWarraich/minibroker/internal/server"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
@@ -36,7 +41,14 @@ func main() {
 	syncFlag := flag.String("sync", "interval", "with -data-dir: when to fsync, always | interval | never")
 	segmentBytes := flag.Int64("segment-bytes", 16<<20, "with -data-dir: start a new segment file past this size")
 	retentionBytes := flag.Int64("retention-bytes", 0, "with -data-dir: per subject, delete oldest segments past this size (0 = keep all)")
+	follow := flag.String("follow", "", "leader address: run as a follower and copy its subject logs (needs -data-dir)")
+	followTopics := flag.String("follow-topics", "", "with -follow: comma separated subjects to copy")
+	followTLS := flag.Bool("follow-tls", false, "with -follow: use tls to reach the leader")
 	flag.Parse()
+
+	if *follow != "" && (*dataDir == "" || *followTopics == "") {
+		log.Fatal("-follow needs -data-dir and -follow-topics")
+	}
 
 	syncPolicy, err := commitlog.ParseSyncPolicy(*syncFlag)
 	if err != nil {
@@ -109,8 +121,36 @@ func main() {
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+
+	followerDone := make(chan struct{})
+	if *follow != "" {
+		creds := insecure.NewCredentials()
+		if *followTLS {
+			creds = credentials.NewTLS(&tls.Config{})
+		}
+		conn, err := grpc.NewClient(*follow, grpc.WithTransportCredentials(creds))
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer conn.Close()
+		f := &replication.Follower{
+			Leader: brokerpb.NewBrokerClient(conn),
+			Broker: b,
+			Topics: strings.Split(*followTopics, ","),
+			Token:  token, // same shared token as clients use
+		}
+		log.Printf("following %s for %s", *follow, *followTopics)
+		go func() {
+			f.Run(ctx)
+			close(followerDone)
+		}()
+	} else {
+		close(followerDone)
+	}
 	defer stop()
 	<-ctx.Done()
+	// stop copying before the broker (and its logs) close
+	<-followerDone
 
 	log.Println("shutting down")
 	hs.Shutdown()
