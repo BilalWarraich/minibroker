@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 
 	"github.com/BilalWarraich/minibroker/gen/brokerpb"
@@ -102,4 +103,19 @@ func (s *Server) sendFromDisk(topic string, next *uint64, upto uint64, send func
 		}
 	}
 	return nil
+}
+
+func (s *Server) ListLogs(ctx context.Context, _ *brokerpb.ListLogsRequest) (*brokerpb.ListLogsResponse, error) {
+	logs, err := s.b.Logs()
+	if errors.Is(err, broker.ErrNotPersistent) {
+		return nil, status.Error(codes.FailedPrecondition, "replication needs the leader to run with -data-dir")
+	}
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	resp := &brokerpb.ListLogsResponse{}
+	for _, l := range logs {
+		resp.Logs = append(resp.Logs, &brokerpb.LogInfo{Topic: l.Topic, NextOffset: l.NextOffset})
+	}
+	return resp, nil
 }

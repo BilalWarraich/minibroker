@@ -24,6 +24,7 @@ const (
 	Broker_ListTopics_FullMethodName = "/minibroker.v1.Broker/ListTopics"
 	Broker_Ack_FullMethodName        = "/minibroker.v1.Broker/Ack"
 	Broker_Replicate_FullMethodName  = "/minibroker.v1.Broker/Replicate"
+	Broker_ListLogs_FullMethodName   = "/minibroker.v1.Broker/ListLogs"
 )
 
 // BrokerClient is the client API for Broker service.
@@ -41,6 +42,9 @@ type BrokerClient interface {
 	// Replicate streams a subject's log to a follower from from_offset on, every
 	// offset exactly once and in order, then keeps going live.
 	Replicate(ctx context.Context, in *ReplicateRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[Record], error)
+	// ListLogs lists the subjects that have a log on disk with their next
+	// offset. Followers poll it to find new subjects and to measure their lag.
+	ListLogs(ctx context.Context, in *ListLogsRequest, opts ...grpc.CallOption) (*ListLogsResponse, error)
 }
 
 type brokerClient struct {
@@ -119,6 +123,16 @@ func (c *brokerClient) Replicate(ctx context.Context, in *ReplicateRequest, opts
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Broker_ReplicateClient = grpc.ServerStreamingClient[Record]
 
+func (c *brokerClient) ListLogs(ctx context.Context, in *ListLogsRequest, opts ...grpc.CallOption) (*ListLogsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListLogsResponse)
+	err := c.cc.Invoke(ctx, Broker_ListLogs_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // BrokerServer is the server API for Broker service.
 // All implementations must embed UnimplementedBrokerServer
 // for forward compatibility.
@@ -134,6 +148,9 @@ type BrokerServer interface {
 	// Replicate streams a subject's log to a follower from from_offset on, every
 	// offset exactly once and in order, then keeps going live.
 	Replicate(*ReplicateRequest, grpc.ServerStreamingServer[Record]) error
+	// ListLogs lists the subjects that have a log on disk with their next
+	// offset. Followers poll it to find new subjects and to measure their lag.
+	ListLogs(context.Context, *ListLogsRequest) (*ListLogsResponse, error)
 	mustEmbedUnimplementedBrokerServer()
 }
 
@@ -158,6 +175,9 @@ func (UnimplementedBrokerServer) Ack(context.Context, *AckRequest) (*AckResponse
 }
 func (UnimplementedBrokerServer) Replicate(*ReplicateRequest, grpc.ServerStreamingServer[Record]) error {
 	return status.Errorf(codes.Unimplemented, "method Replicate not implemented")
+}
+func (UnimplementedBrokerServer) ListLogs(context.Context, *ListLogsRequest) (*ListLogsResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListLogs not implemented")
 }
 func (UnimplementedBrokerServer) mustEmbedUnimplementedBrokerServer() {}
 func (UnimplementedBrokerServer) testEmbeddedByValue()                {}
@@ -256,6 +276,24 @@ func _Broker_Replicate_Handler(srv interface{}, stream grpc.ServerStream) error 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Broker_ReplicateServer = grpc.ServerStreamingServer[Record]
 
+func _Broker_ListLogs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListLogsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BrokerServer).ListLogs(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Broker_ListLogs_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BrokerServer).ListLogs(ctx, req.(*ListLogsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Broker_ServiceDesc is the grpc.ServiceDesc for Broker service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -274,6 +312,10 @@ var Broker_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Ack",
 			Handler:    _Broker_Ack_Handler,
+		},
+		{
+			MethodName: "ListLogs",
+			Handler:    _Broker_ListLogs_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

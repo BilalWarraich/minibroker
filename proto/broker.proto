@@ -16,6 +16,20 @@ service Broker {
   // Replicate streams a subject's log to a follower from from_offset on, every
   // offset exactly once and in order, then keeps going live.
   rpc Replicate(ReplicateRequest) returns (stream Record);
+  // ListLogs lists the subjects that have a log on disk with their next
+  // offset. Followers poll it to find new subjects and to measure their lag.
+  rpc ListLogs(ListLogsRequest) returns (ListLogsResponse);
+}
+
+message ListLogsRequest {}
+
+message LogInfo {
+  string topic = 1;
+  uint64 next_offset = 2;
+}
+
+message ListLogsResponse {
+  repeated LogInfo logs = 1;
 }
 
 message ReplicateRequest {

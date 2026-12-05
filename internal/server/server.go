@@ -33,6 +33,9 @@ func (s *Server) Publish(ctx context.Context, req *brokerpb.PublishRequest) (*br
 	}
 
 	msg, delivered, dropped, err := s.b.Publish(req.GetTopic(), req.GetData())
+	if errors.Is(err, broker.ErrReadOnly) {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
 	if errors.Is(err, broker.ErrWildcardInPub) || errors.Is(err, broker.ErrBadSubject) {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}

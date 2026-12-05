@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -19,6 +20,7 @@ var (
 	ErrClosed        = errors.New("broker closed")
 	ErrNotPersistent = errors.New("subscribing from an offset needs the broker to run with a data dir")
 	ErrFromPattern   = errors.New("subscribing from an offset only works on an exact subject, not a pattern")
+	ErrReadOnly      = errors.New("read-only follower")
 )
 
 type Message struct {
@@ -47,6 +49,10 @@ type Options struct {
 	// DataDir/topics/<subject>. Empty = in memory only, like before.
 	DataDir string
 	Log     commitlog.Options
+	// ReadOnlyFollowerOf is the leader's address when this broker is a
+	// follower. Publish is refused then: the follower's logs must only ever
+	// get records from the leader, or the offsets would fork.
+	ReadOnlyFollowerOf string
 }
 
 // Locking:
@@ -359,6 +365,9 @@ func (b *Broker) Publish(name string, data []byte) (msg Message, delivered, drop
 	if !validSubject(name) {
 		return msg, 0, 0, ErrBadSubject
 	}
+	if b.opts.ReadOnlyFollowerOf != "" {
+		return msg, 0, 0, fmt.Errorf("%w of %s, publish there", ErrReadOnly, b.opts.ReadOnlyFollowerOf)
+	}
 	msg = Message{
 		ID:          b.nextMsgID.Add(1),
 		Topic:       name,
@@ -435,6 +444,38 @@ func (b *Broker) ApplyReplicated(name string, off uint64, t time.Time, data []by
 	b.deliverAll(name, msg)
 	sl.mu.Unlock()
 	return sl.log.WaitDurable(off)
+}
+
+type LogInfo struct {
+	Topic      string
+	NextOffset uint64
+}
+
+// Logs lists every subject that has a log on disk, sorted, with its next
+// offset. That's what a follower uses to find subjects it doesn't have yet.
+func (b *Broker) Logs() ([]LogInfo, error) {
+	if b.opts.DataDir == "" {
+		return nil, ErrNotPersistent
+	}
+	entries, err := os.ReadDir(filepath.Join(b.opts.DataDir, "topics"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []LogInfo
+	for _, e := range entries {
+		if !e.IsDir() || !validSubject(e.Name()) {
+			continue
+		}
+		next, err := b.NextOffset(e.Name())
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, LogInfo{Topic: e.Name(), NextOffset: next})
+	}
+	return out, nil // ReadDir is already sorted by name
 }
 
 // NextOffset is the offset the next record on this subject will get.
