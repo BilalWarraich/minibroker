@@ -132,30 +132,37 @@ mbctl -group billing sub orders.created      # resumes after the group's last ac
 
 ## Replication (in progress)
 
-A broker started with `-follow <leader>` copies the leader's subject logs, record by record, with
-the **same offsets and timestamps**, so the follower's segment files end up byte-for-byte identical.
+A broker started with `-follow <leader>` is a read-only follower: it copies the leader's subject logs,
+record by record, with the **same offsets and timestamps**, so its segment files end up byte-for-byte
+identical to the leader's.
 
 ```
-minibroker -data-dir ./leader                                   # leader on :50051
-minibroker -addr :50052 -data-dir ./follower \
-           -follow localhost:50051 -follow-topics orders.created   # follower
-mbctl -addr localhost:50052 -from 0 sub orders.created          # read from the follower
+minibroker -data-dir ./leader                                        # leader on :50051
+minibroker -addr :50052 -data-dir ./follower -follow localhost:50051 # follower, copies every subject
+mbctl -addr localhost:50052 -from 0 sub orders.created               # read from the follower
 ```
 
-- The leader's `Replicate` stream sends a subject from the follower's offset on, catch-up from
-  disk then live. Live delivery drops messages for a slow reader, so after every live message the
-  leader also sends whatever else is already in the log, and the follower never sees a hole
-  (`TestReplicateStreamHasNoGaps` runs with a 1-message buffer: ~1980 of 2000 live messages
-  dropped, all filled from disk).
-- The follower writes with `WriteAtOffset`, which refuses anything that isn't exactly its next
-  offset, so a gap or a duplicate is an error, never a quietly shifted log.
-- Every (re)connect starts at the follower's local next offset: restart it, kill it, drop the
-  connection, it carries on where it was (`TestFollowerResumesAfterRestart`).
-- Local subscribers on the follower get replicated messages with the leader's offsets.
+- **No holes.** The leader's `Replicate` stream sends a subject from the follower's offset on, catch-up
+  from disk then live. Live delivery drops messages for a slow reader, so after every live message the
+  leader also sends whatever else is already in the log (`TestReplicateStreamHasNoGaps` runs with a
+  1-message buffer: ~1980 of 2000 live messages dropped, all filled from disk).
+- **No shifted offsets.** The follower writes with `WriteAtOffset`, which refuses anything that isn't
+  exactly its next offset, so a gap or a duplicate is an error, never a quietly shifted log. A follower
+  that's *ahead* of the leader is refused too (the logs have diverged).
+- **Resumes anywhere.** Every (re)connect starts at the follower's local next offset: restart it, kill it,
+  restart the leader, it carries on (`TestFollowerResumesAfterRestart`, `TestFollowerSurvivesLeaderRestart`).
+  Retries back off exponentially with full jitter, so many followers (or subjects) losing the leader at
+  the same time don't all come back at the same instant.
+- **Discovery.** The follower polls the leader's `ListLogs` (every 2s) and starts copying subjects it
+  didn't know about. `-follow-topics a,b` limits it to a fixed list instead.
+- **Read-only.** `Publish` on a follower is `FAILED_PRECONDITION` ("read-only follower of X, publish
+  there"); its log may only ever get records from the leader. Reads, `-from` and consumer groups work.
+- **Lag metrics** on the follower: `minibroker_follower_lag_records` (leader next offset minus local, summed),
+  `_subjects_behind`, `_subjects`, `_leader_reachable`. Measured on each poll, so up to 2s old. No
+  per-subject labels, same reasoning as the other metrics.
 
-Not done yet: subjects have to be listed (`-follow-topics`), the follower still accepts publishes
-of its own (don't), and replication is asynchronous, so the leader acks before the follower has
-it. Discovery, a read-only follower, `acks=all` and failover are the next steps.
+Not done yet: replication is asynchronous (the leader acks before the follower has the record), and
+there's no failover. `acks=all` and a failover procedure are next.
 
 ## How it works
 
@@ -305,7 +312,8 @@ grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
 Flags: `-addr` (`:50051`), `-buffer` per-subscriber buffer (64), `-max-drops` (100), `-replay-size` (0 = off),
 `-metrics-addr` (`:9090`), `-data-dir` (empty = in memory), `-sync` (`always` / `interval` / `never`),
 `-segment-bytes` (16MB), `-retention-bytes` (per subject, 0 = keep all),
-`-follow` (leader address), `-follow-topics` (comma separated), `-follow-tls`.
+`-follow` (leader address, makes this broker a read-only follower), `-follow-topics` (comma separated,
+empty = every subject), `-follow-tls`.
 
 `mbctl` flags: `-addr`, `-tls`, `-replay N`, `-from OFFSET`, `-group NAME`.
 

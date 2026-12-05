@@ -42,12 +42,12 @@ func main() {
 	segmentBytes := flag.Int64("segment-bytes", 16<<20, "with -data-dir: start a new segment file past this size")
 	retentionBytes := flag.Int64("retention-bytes", 0, "with -data-dir: per subject, delete oldest segments past this size (0 = keep all)")
 	follow := flag.String("follow", "", "leader address: run as a follower and copy its subject logs (needs -data-dir)")
-	followTopics := flag.String("follow-topics", "", "with -follow: comma separated subjects to copy")
+	followTopics := flag.String("follow-topics", "", "with -follow: comma separated subjects to copy (empty = every subject the leader has)")
 	followTLS := flag.Bool("follow-tls", false, "with -follow: use tls to reach the leader")
 	flag.Parse()
 
-	if *follow != "" && (*dataDir == "" || *followTopics == "") {
-		log.Fatal("-follow needs -data-dir and -follow-topics")
+	if *follow != "" && *dataDir == "" {
+		log.Fatal("-follow needs -data-dir")
 	}
 
 	syncPolicy, err := commitlog.ParseSyncPolicy(*syncFlag)
@@ -69,9 +69,33 @@ func main() {
 
 	b := broker.New(broker.Options{
 		BufferSize: *buf, MaxDrops: *maxDrops, ReplaySize: *replaySize,
-		DataDir: *dataDir,
-		Log:     commitlog.Options{Sync: syncPolicy, SegmentBytes: *segmentBytes, RetentionBytes: *retentionBytes},
+		DataDir:            *dataDir,
+		Log:                commitlog.Options{Sync: syncPolicy, SegmentBytes: *segmentBytes, RetentionBytes: *retentionBytes},
+		ReadOnlyFollowerOf: *follow,
 	})
+
+	// the follower is set up here so its lag can go into the metrics, it
+	// starts copying further down once everything is listening
+	var follower *replication.Follower
+	if *follow != "" {
+		creds := insecure.NewCredentials()
+		if *followTLS {
+			creds = credentials.NewTLS(&tls.Config{})
+		}
+		conn, err := grpc.NewClient(*follow, grpc.WithTransportCredentials(creds))
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer conn.Close()
+		follower = &replication.Follower{
+			Leader: brokerpb.NewBrokerClient(conn),
+			Broker: b,
+			Token:  os.Getenv("MINIBROKER_TOKEN"), // same shared token as clients use
+		}
+		if *followTopics != "" {
+			follower.Topics = strings.Split(*followTopics, ",")
+		}
+	}
 	if *dataDir != "" {
 		log.Printf("persisting to %s (sync=%s)", *dataDir, syncPolicy)
 	}
@@ -110,7 +134,11 @@ func main() {
 	var metricsSrv *http.Server
 	if *metricsAddr != "" {
 		mux := http.NewServeMux()
-		mux.Handle("/metrics", promhttp.HandlerFor(metrics.NewRegistry(b), promhttp.HandlerOpts{}))
+		reg := metrics.NewRegistry(b)
+		if follower != nil {
+			reg.MustRegister(metrics.FollowerCollector(follower))
+		}
+		mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 		metricsSrv = &http.Server{Addr: *metricsAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		go func() {
 			log.Printf("metrics on %s/metrics", *metricsAddr)
@@ -123,25 +151,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 
 	followerDone := make(chan struct{})
-	if *follow != "" {
-		creds := insecure.NewCredentials()
-		if *followTLS {
-			creds = credentials.NewTLS(&tls.Config{})
+	if follower != nil {
+		what := *followTopics
+		if what == "" {
+			what = "every subject"
 		}
-		conn, err := grpc.NewClient(*follow, grpc.WithTransportCredentials(creds))
-		if err != nil {
-			log.Fatal(err)
-		}
-		defer conn.Close()
-		f := &replication.Follower{
-			Leader: brokerpb.NewBrokerClient(conn),
-			Broker: b,
-			Topics: strings.Split(*followTopics, ","),
-			Token:  token, // same shared token as clients use
-		}
-		log.Printf("following %s for %s", *follow, *followTopics)
+		log.Printf("read-only follower of %s, copying %s", *follow, what)
 		go func() {
-			f.Run(ctx)
+			follower.Run(ctx)
 			close(followerDone)
 		}()
 	} else {

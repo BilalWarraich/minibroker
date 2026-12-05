@@ -23,6 +23,12 @@ func leader(t *testing.T, opts broker.Options) (*broker.Broker, brokerpb.BrokerC
 	opts.DataDir = t.TempDir()
 	b := broker.New(opts)
 	t.Cleanup(b.Close)
+	return leaderWith(t, b)
+}
+
+// leaderWith serves an existing broker over an in-memory grpc connection
+func leaderWith(t *testing.T, b *broker.Broker) (*broker.Broker, brokerpb.BrokerClient) {
+	t.Helper()
 
 	lis := bufconn.Listen(1 << 20)
 	gs := grpc.NewServer()

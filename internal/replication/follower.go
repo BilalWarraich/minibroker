@@ -5,6 +5,7 @@ package replication
 import (
 	"context"
 	"log"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -16,16 +17,39 @@ import (
 type Follower struct {
 	Leader brokerpb.BrokerClient
 	Broker *broker.Broker
+	// Topics to follow. Empty = follow everything the leader has, including
+	// subjects created later (found by polling ListLogs).
 	Topics []string
 	// Token is sent to the leader like mbctl does, empty = no auth
 	Token string
 
 	MinBackoff, MaxBackoff time.Duration
+	// how often to ask the leader for its subjects and offsets (discovery + lag)
+	PollEvery time.Duration
+
+	mu      sync.Mutex
+	stats   Stats
+	started map[string]bool
 }
 
-// Run follows every topic until ctx is cancelled. Each topic gets its own
-// goroutine and its own stream, so one slow or broken subject doesn't hold up
-// the others.
+// Stats is what the follower knows about how far behind it is. Lag is
+// measured on each poll, so it's at most PollEvery old.
+type Stats struct {
+	Subjects        int    // subjects being followed
+	SubjectsBehind  int    // of those, how many the leader has more records for
+	LagRecords      uint64 // sum over subjects of leader next offset - local next offset
+	LeaderReachable bool   // last ListLogs call worked
+	LastPoll        time.Time
+}
+
+func (f *Follower) Stats() Stats {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stats
+}
+
+// Run follows until ctx is cancelled. Each subject gets its own goroutine and
+// stream, so one slow or broken subject doesn't hold up the others.
 func (f *Follower) Run(ctx context.Context) {
 	if f.MinBackoff <= 0 {
 		f.MinBackoff = 200 * time.Millisecond
@@ -33,18 +57,87 @@ func (f *Follower) Run(ctx context.Context) {
 	if f.MaxBackoff <= 0 {
 		f.MaxBackoff = 10 * time.Second
 	}
+	if f.PollEvery <= 0 {
+		f.PollEvery = 2 * time.Second
+	}
 	if f.Token != "" {
 		ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+f.Token)
 	}
+	f.mu.Lock()
+	f.started = make(map[string]bool)
+	f.mu.Unlock()
+
 	var wg sync.WaitGroup
-	for _, t := range f.Topics {
+	start := func(topic string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.started[topic] {
+			return
+		}
+		f.started[topic] = true
+		f.stats.Subjects = len(f.started)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			f.follow(ctx, t)
+			f.follow(ctx, topic)
 		}()
 	}
-	wg.Wait()
+	for _, t := range f.Topics {
+		start(t)
+	}
+
+	// discovery and lag both come from the same poll
+	t := time.NewTicker(f.PollEvery)
+	defer t.Stop()
+	for {
+		f.poll(ctx, start)
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		case <-t.C:
+		}
+	}
+}
+
+func (f *Follower) poll(ctx context.Context, start func(string)) {
+	resp, err := f.Leader.ListLogs(ctx, &brokerpb.ListLogsRequest{})
+	if err != nil {
+		f.mu.Lock()
+		f.stats.LeaderReachable = false
+		f.mu.Unlock()
+		return
+	}
+	if len(f.Topics) == 0 {
+		for _, l := range resp.GetLogs() {
+			start(l.GetTopic())
+		}
+	}
+
+	var lag uint64
+	behind := 0
+	for _, l := range resp.GetLogs() {
+		f.mu.Lock()
+		following := f.started[l.GetTopic()]
+		f.mu.Unlock()
+		if !following {
+			continue
+		}
+		local, err := f.Broker.NextOffset(l.GetTopic())
+		if err != nil {
+			continue
+		}
+		if l.GetNextOffset() > local {
+			lag += l.GetNextOffset() - local
+			behind++
+		}
+	}
+	f.mu.Lock()
+	f.stats.LeaderReachable = true
+	f.stats.LagRecords = lag
+	f.stats.SubjectsBehind = behind
+	f.stats.LastPoll = time.Now()
+	f.mu.Unlock()
 }
 
 func (f *Follower) follow(ctx context.Context, topic string) {
@@ -57,9 +150,13 @@ func (f *Follower) follow(ctx context.Context, topic string) {
 		if progressed {
 			backoff = f.MinBackoff
 		}
-		log.Printf("replication: %s: %v (retrying in %v)", topic, err, backoff)
+		// full jitter: sleep a random time up to the backoff, so a lot of
+		// followers (or subjects) losing the leader at once don't all come
+		// back at the same instant and hammer it
+		sleep := time.Duration(rand.Int64N(int64(backoff)) + 1)
+		log.Printf("replication: %s: %v (retrying in %v)", topic, err, sleep.Round(time.Millisecond))
 		select {
-		case <-time.After(backoff):
+		case <-time.After(sleep):
 		case <-ctx.Done():
 			return
 		}

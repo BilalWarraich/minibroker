@@ -7,6 +7,7 @@ package metrics
 
 import (
 	"github.com/BilalWarraich/minibroker/internal/broker"
+	"github.com/BilalWarraich/minibroker/internal/replication"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 )
@@ -51,4 +52,40 @@ func NewRegistry(b *broker.Broker) *prometheus.Registry {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
 	return reg
+}
+
+var (
+	followLagDesc     = prometheus.NewDesc("minibroker_follower_lag_records", "records the follower is behind the leader, summed over subjects", nil, nil)
+	followBehindDesc  = prometheus.NewDesc("minibroker_follower_subjects_behind", "subjects where the leader has records the follower doesn't yet", nil, nil)
+	followSubjectsDsc = prometheus.NewDesc("minibroker_follower_subjects", "subjects being followed", nil, nil)
+	followUpDesc      = prometheus.NewDesc("minibroker_follower_leader_reachable", "1 if the last poll of the leader worked", nil, nil)
+)
+
+// FollowerCollector exposes replication lag. Like the rest, no topic labels:
+// the totals are what you alert on, and subjects are client-controlled.
+func FollowerCollector(f interface{ Stats() replication.Stats }) prometheus.Collector {
+	return followerCollector{f}
+}
+
+type followerCollector struct {
+	f interface{ Stats() replication.Stats }
+}
+
+func (c followerCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- followLagDesc
+	ch <- followBehindDesc
+	ch <- followSubjectsDsc
+	ch <- followUpDesc
+}
+
+func (c followerCollector) Collect(ch chan<- prometheus.Metric) {
+	st := c.f.Stats()
+	up := 0.0
+	if st.LeaderReachable {
+		up = 1
+	}
+	ch <- prometheus.MustNewConstMetric(followLagDesc, prometheus.GaugeValue, float64(st.LagRecords))
+	ch <- prometheus.MustNewConstMetric(followBehindDesc, prometheus.GaugeValue, float64(st.SubjectsBehind))
+	ch <- prometheus.MustNewConstMetric(followSubjectsDsc, prometheus.GaugeValue, float64(st.Subjects))
+	ch <- prometheus.MustNewConstMetric(followUpDesc, prometheus.GaugeValue, up)
 }
