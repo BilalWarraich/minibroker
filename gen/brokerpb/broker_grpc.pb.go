@@ -19,12 +19,14 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Broker_Publish_FullMethodName    = "/minibroker.v1.Broker/Publish"
-	Broker_Subscribe_FullMethodName  = "/minibroker.v1.Broker/Subscribe"
-	Broker_ListTopics_FullMethodName = "/minibroker.v1.Broker/ListTopics"
-	Broker_Ack_FullMethodName        = "/minibroker.v1.Broker/Ack"
-	Broker_Replicate_FullMethodName  = "/minibroker.v1.Broker/Replicate"
-	Broker_ListLogs_FullMethodName   = "/minibroker.v1.Broker/ListLogs"
+	Broker_Publish_FullMethodName         = "/minibroker.v1.Broker/Publish"
+	Broker_Subscribe_FullMethodName       = "/minibroker.v1.Broker/Subscribe"
+	Broker_ListTopics_FullMethodName      = "/minibroker.v1.Broker/ListTopics"
+	Broker_Ack_FullMethodName             = "/minibroker.v1.Broker/Ack"
+	Broker_Replicate_FullMethodName       = "/minibroker.v1.Broker/Replicate"
+	Broker_ListLogs_FullMethodName        = "/minibroker.v1.Broker/ListLogs"
+	Broker_ReportOffset_FullMethodName    = "/minibroker.v1.Broker/ReportOffset"
+	Broker_FollowerSession_FullMethodName = "/minibroker.v1.Broker/FollowerSession"
 )
 
 // BrokerClient is the client API for Broker service.
@@ -45,6 +47,13 @@ type BrokerClient interface {
 	// ListLogs lists the subjects that have a log on disk with their next
 	// offset. Followers poll it to find new subjects and to measure their lag.
 	ListLogs(ctx context.Context, in *ListLogsRequest, opts ...grpc.CallOption) (*ListLogsResponse, error)
+	// ReportOffset: a follower telling the leader how far it has durably
+	// written a subject. That's what acks=all publishes wait on.
+	ReportOffset(ctx context.Context, in *ReportOffsetRequest, opts ...grpc.CallOption) (*ReportOffsetResponse, error)
+	// FollowerSession is held open by a follower for as long as it runs. The
+	// leader counts it as connected while it's open, so acks=all knows who to
+	// wait for even before the follower streams a given subject.
+	FollowerSession(ctx context.Context, in *FollowerSessionRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[FollowerSessionEvent], error)
 }
 
 type brokerClient struct {
@@ -133,6 +142,35 @@ func (c *brokerClient) ListLogs(ctx context.Context, in *ListLogsRequest, opts .
 	return out, nil
 }
 
+func (c *brokerClient) ReportOffset(ctx context.Context, in *ReportOffsetRequest, opts ...grpc.CallOption) (*ReportOffsetResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReportOffsetResponse)
+	err := c.cc.Invoke(ctx, Broker_ReportOffset_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *brokerClient) FollowerSession(ctx context.Context, in *FollowerSessionRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[FollowerSessionEvent], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Broker_ServiceDesc.Streams[2], Broker_FollowerSession_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[FollowerSessionRequest, FollowerSessionEvent]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Broker_FollowerSessionClient = grpc.ServerStreamingClient[FollowerSessionEvent]
+
 // BrokerServer is the server API for Broker service.
 // All implementations must embed UnimplementedBrokerServer
 // for forward compatibility.
@@ -151,6 +189,13 @@ type BrokerServer interface {
 	// ListLogs lists the subjects that have a log on disk with their next
 	// offset. Followers poll it to find new subjects and to measure their lag.
 	ListLogs(context.Context, *ListLogsRequest) (*ListLogsResponse, error)
+	// ReportOffset: a follower telling the leader how far it has durably
+	// written a subject. That's what acks=all publishes wait on.
+	ReportOffset(context.Context, *ReportOffsetRequest) (*ReportOffsetResponse, error)
+	// FollowerSession is held open by a follower for as long as it runs. The
+	// leader counts it as connected while it's open, so acks=all knows who to
+	// wait for even before the follower streams a given subject.
+	FollowerSession(*FollowerSessionRequest, grpc.ServerStreamingServer[FollowerSessionEvent]) error
 	mustEmbedUnimplementedBrokerServer()
 }
 
@@ -178,6 +223,12 @@ func (UnimplementedBrokerServer) Replicate(*ReplicateRequest, grpc.ServerStreami
 }
 func (UnimplementedBrokerServer) ListLogs(context.Context, *ListLogsRequest) (*ListLogsResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ListLogs not implemented")
+}
+func (UnimplementedBrokerServer) ReportOffset(context.Context, *ReportOffsetRequest) (*ReportOffsetResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ReportOffset not implemented")
+}
+func (UnimplementedBrokerServer) FollowerSession(*FollowerSessionRequest, grpc.ServerStreamingServer[FollowerSessionEvent]) error {
+	return status.Errorf(codes.Unimplemented, "method FollowerSession not implemented")
 }
 func (UnimplementedBrokerServer) mustEmbedUnimplementedBrokerServer() {}
 func (UnimplementedBrokerServer) testEmbeddedByValue()                {}
@@ -294,6 +345,35 @@ func _Broker_ListLogs_Handler(srv interface{}, ctx context.Context, dec func(int
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Broker_ReportOffset_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReportOffsetRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BrokerServer).ReportOffset(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Broker_ReportOffset_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BrokerServer).ReportOffset(ctx, req.(*ReportOffsetRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Broker_FollowerSession_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(FollowerSessionRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(BrokerServer).FollowerSession(m, &grpc.GenericServerStream[FollowerSessionRequest, FollowerSessionEvent]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Broker_FollowerSessionServer = grpc.ServerStreamingServer[FollowerSessionEvent]
+
 // Broker_ServiceDesc is the grpc.ServiceDesc for Broker service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -317,6 +397,10 @@ var Broker_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "ListLogs",
 			Handler:    _Broker_ListLogs_Handler,
 		},
+		{
+			MethodName: "ReportOffset",
+			Handler:    _Broker_ReportOffset_Handler,
+		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
@@ -327,6 +411,11 @@ var Broker_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "Replicate",
 			Handler:       _Broker_Replicate_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "FollowerSession",
+			Handler:       _Broker_FollowerSession_Handler,
 			ServerStreams: true,
 		},
 	},

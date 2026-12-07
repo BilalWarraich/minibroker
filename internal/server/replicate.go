@@ -33,6 +33,10 @@ func (s *Server) Replicate(req *brokerpb.ReplicateRequest, stream brokerpb.Broke
 	case err != nil:
 		return status.Error(codes.Internal, err.Error())
 	}
+	if id := req.GetFollowerId(); id != "" && s.Acks != nil {
+		s.Acks.StreamOpened(id, topic)
+		defer s.Acks.StreamClosed(id, topic)
+	}
 	if next > end {
 		// the follower has records the leader doesn't: the logs have diverged
 		return status.Errorf(codes.FailedPrecondition, "follower is at offset %d but %s only goes to %d", next, topic, end)
@@ -118,4 +122,27 @@ func (s *Server) ListLogs(ctx context.Context, _ *brokerpb.ListLogsRequest) (*br
 		resp.Logs = append(resp.Logs, &brokerpb.LogInfo{Topic: l.Topic, NextOffset: l.NextOffset})
 	}
 	return resp, nil
+}
+
+func (s *Server) ReportOffset(ctx context.Context, req *brokerpb.ReportOffsetRequest) (*brokerpb.ReportOffsetResponse, error) {
+	if s.Acks != nil && req.GetFollowerId() != "" {
+		s.Acks.Report(req.GetFollowerId(), req.GetTopic(), req.GetDurableNext())
+	}
+	return &brokerpb.ReportOffsetResponse{}, nil
+}
+
+// FollowerSession just stays open until the follower goes away; while it's
+// open the follower counts as connected for acks=all. A killed follower's
+// connection drops and this returns right away. (A silent network partition
+// would only show up via grpc keepalives, which aren't tuned here.)
+func (s *Server) FollowerSession(req *brokerpb.FollowerSessionRequest, stream brokerpb.Broker_FollowerSessionServer) error {
+	if req.GetFollowerId() == "" {
+		return status.Error(codes.InvalidArgument, "follower_id is required")
+	}
+	if s.Acks != nil {
+		s.Acks.SessionOpened(req.GetFollowerId())
+		defer s.Acks.SessionClosed(req.GetFollowerId())
+	}
+	<-stream.Context().Done()
+	return nil
 }

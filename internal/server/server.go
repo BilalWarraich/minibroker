@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/BilalWarraich/minibroker/gen/brokerpb"
+	"github.com/BilalWarraich/minibroker/internal/acks"
 	"github.com/BilalWarraich/minibroker/internal/broker"
 	"github.com/BilalWarraich/minibroker/internal/offsets"
 	"google.golang.org/grpc/codes"
@@ -18,6 +19,10 @@ type Server struct {
 	b *broker.Broker
 	// Offsets stores consumer group positions, nil when running in memory
 	Offsets *offsets.Store
+	// Acks tracks followers. With AcksAll, a publish is only acknowledged
+	// once every connected follower has the record on disk.
+	Acks    *acks.Tracker
+	AcksAll bool
 }
 
 func New(b *broker.Broker) *Server {
@@ -44,6 +49,20 @@ func (s *Server) Publish(ctx context.Context, req *brokerpb.PublishRequest) (*br
 	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if s.AcksAll && msg.Persisted {
+		// note the record is already on the leader at this point, so an
+		// error here means "not confirmed on the followers", not "not written".
+		// A client retrying can create a duplicate (consumers dedupe by content
+		// or an idempotency key, the classic ambiguity of a failed ack)
+		switch err := s.Acks.WaitFor(ctx, req.GetTopic(), msg.Offset); {
+		case errors.Is(err, acks.ErrNoFollowers):
+			return nil, status.Errorf(codes.Unavailable, "%v (written on the leader at offset %d)", err, msg.Offset)
+		case errors.Is(err, acks.ErrTimeout):
+			return nil, status.Errorf(codes.DeadlineExceeded, "%v (written on the leader at offset %d)", err, msg.Offset)
+		case err != nil:
+			return nil, status.FromContextError(err).Err()
+		}
 	}
 	return &brokerpb.PublishResponse{
 		Id:        msg.ID,
