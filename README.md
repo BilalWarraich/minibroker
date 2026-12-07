@@ -161,8 +161,43 @@ mbctl -addr localhost:50052 -from 0 sub orders.created               # read from
   `_subjects_behind`, `_subjects`, `_leader_reachable`. Measured on each poll, so up to 2s old. No
   per-subject labels, same reasoning as the other metrics.
 
-Not done yet: replication is asynchronous (the leader acks before the follower has the record), and
-there's no failover. `acks=all` and a failover procedure are next.
+### acks=all
+
+By default replication is asynchronous: the leader acks a publish once *it* has the record, and a
+follower catches up a moment later. With `-acks all` the leader only acks once **every connected
+follower** has written the record (as durably as that follower's own `-sync` makes it).
+
+```
+minibroker -data-dir ./leader -acks all -acks-timeout 5s
+minibroker -addr :50052 -data-dir ./follower -follow localhost:50051 -follower-id replica-1
+```
+
+- Followers keep a `FollowerSession` stream open; that's what "connected" means, and a killed
+  follower's connection drops right away. Each follower streams its position back with
+  `ReportOffset` (one reporter goroutine per subject that coalesces: under load it sends the latest
+  offset, not one call per record). Publishes wait on a `sync.Cond`, no polling.
+- **No follower connected: the publish fails straight away** with `UNAVAILABLE`. That's choosing
+  durability over availability (Kafka's `min.insync.replicas` + `NotEnoughReplicas`): if you asked for
+  two copies, a silent one-copy ack would be a lie. The other choice, degrading to leader-only, keeps
+  writes up during a follower outage but quietly weakens what an ack means.
+- **Follower connected but slow** (or a brand new subject it hasn't discovered yet, up to 2s): the publish
+  waits up to `-acks-timeout`, then fails with `DEADLINE_EXCEEDED`.
+- A failed `acks=all` publish **was still written on the leader** (the error says at which offset), it
+  just isn't confirmed on the followers. A client that retries can create a duplicate, the classic
+  ambiguity of a lost ack; consumers should dedupe by content or an idempotency key.
+
+Publish latency, one publish at a time over loopback grpc, 256 byte payload, leader and follower on
+the same ext4 disk:
+
+| | acks=leader | acks=all |
+|---|---|---|
+| `sync=interval` | ~157 µs | ~270 µs (~1.7x) |
+| `sync=always` | ~440 µs | ~710 µs (~1.6x) |
+
+The extra cost is a round trip to the follower plus, with `sync=always`, the follower's own fsync.
+
+Not done yet: no failover. If the leader dies, followers keep their data but nobody takes over;
+a manual failover procedure is next.
 
 ## How it works
 
@@ -313,7 +348,7 @@ Flags: `-addr` (`:50051`), `-buffer` per-subscriber buffer (64), `-max-drops` (1
 `-metrics-addr` (`:9090`), `-data-dir` (empty = in memory), `-sync` (`always` / `interval` / `never`),
 `-segment-bytes` (16MB), `-retention-bytes` (per subject, 0 = keep all),
 `-follow` (leader address, makes this broker a read-only follower), `-follow-topics` (comma separated,
-empty = every subject), `-follow-tls`.
+empty = every subject), `-follow-tls`, `-follower-id`, `-acks` (`leader` / `all`), `-acks-timeout` (5s).
 
 `mbctl` flags: `-addr`, `-tls`, `-replay N`, `-from OFFSET`, `-group NAME`.
 

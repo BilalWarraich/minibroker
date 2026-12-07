@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/BilalWarraich/minibroker/gen/brokerpb"
+	"github.com/BilalWarraich/minibroker/internal/acks"
 	"github.com/BilalWarraich/minibroker/internal/broker"
 	"github.com/BilalWarraich/minibroker/internal/commitlog"
 	"github.com/BilalWarraich/minibroker/internal/metrics"
@@ -44,10 +45,19 @@ func main() {
 	follow := flag.String("follow", "", "leader address: run as a follower and copy its subject logs (needs -data-dir)")
 	followTopics := flag.String("follow-topics", "", "with -follow: comma separated subjects to copy (empty = every subject the leader has)")
 	followTLS := flag.Bool("follow-tls", false, "with -follow: use tls to reach the leader")
+	followerID := flag.String("follower-id", "", "with -follow: name this follower reports to the leader as (default: random)")
+	acksMode := flag.String("acks", "leader", "leader: ack a publish once the leader has it | all: once every connected follower has it too")
+	acksTimeout := flag.Duration("acks-timeout", 5*time.Second, "with -acks all: how long a publish waits for followers before failing")
 	flag.Parse()
 
 	if *follow != "" && *dataDir == "" {
 		log.Fatal("-follow needs -data-dir")
+	}
+	if *acksMode != "leader" && *acksMode != "all" {
+		log.Fatal("-acks is leader or all")
+	}
+	if *acksMode == "all" && *dataDir == "" {
+		log.Fatal("-acks all needs -data-dir")
 	}
 
 	syncPolicy, err := commitlog.ParseSyncPolicy(*syncFlag)
@@ -91,6 +101,7 @@ func main() {
 			Leader: brokerpb.NewBrokerClient(conn),
 			Broker: b,
 			Token:  os.Getenv("MINIBROKER_TOKEN"), // same shared token as clients use
+			ID:     *followerID,
 		}
 		if *followTopics != "" {
 			follower.Topics = strings.Split(*followTopics, ",")
@@ -106,6 +117,11 @@ func main() {
 		grpc.ChainStreamInterceptor(server.LoggingStream, auth.Stream),
 	)
 	srv := server.New(b)
+	srv.Acks = acks.New(*acksTimeout)
+	srv.AcksAll = *acksMode == "all"
+	if srv.AcksAll {
+		log.Printf("acks=all: publishes wait for every connected follower (timeout %v), and fail if none is connected", *acksTimeout)
+	}
 	if *dataDir != "" {
 		store, err := offsets.Open(filepath.Join(*dataDir, "consumers"), broker.ValidSubject)
 		if err != nil {

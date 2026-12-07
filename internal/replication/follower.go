@@ -4,6 +4,8 @@ package replication
 
 import (
 	"context"
+	crand "crypto/rand"
+	"encoding/hex"
 	"log"
 	"math/rand/v2"
 	"sync"
@@ -22,6 +24,8 @@ type Follower struct {
 	Topics []string
 	// Token is sent to the leader like mbctl does, empty = no auth
 	Token string
+	// ID identifies this follower to the leader (for acks=all). Default: random.
+	ID string
 
 	MinBackoff, MaxBackoff time.Duration
 	// how often to ask the leader for its subjects and offsets (discovery + lag)
@@ -60,6 +64,11 @@ func (f *Follower) Run(ctx context.Context) {
 	if f.PollEvery <= 0 {
 		f.PollEvery = 2 * time.Second
 	}
+	if f.ID == "" {
+		var b [6]byte
+		_, _ = crand.Read(b[:])
+		f.ID = "follower-" + hex.EncodeToString(b[:])
+	}
 	if f.Token != "" {
 		ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+f.Token)
 	}
@@ -68,6 +77,12 @@ func (f *Follower) Run(ctx context.Context) {
 	f.mu.Unlock()
 
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		f.session(ctx)
+	}()
+
 	start := func(topic string) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -140,6 +155,30 @@ func (f *Follower) poll(ctx context.Context, start func(string)) {
 	f.mu.Unlock()
 }
 
+// session keeps a FollowerSession open with the leader, reconnecting with the
+// same backoff as the streams. That's how the leader knows we exist.
+func (f *Follower) session(ctx context.Context) {
+	backoff := f.MinBackoff
+	for {
+		stream, err := f.Leader.FollowerSession(ctx, &brokerpb.FollowerSessionRequest{FollowerId: f.ID})
+		if err == nil {
+			backoff = f.MinBackoff
+			for err == nil {
+				_, err = stream.Recv() // blocks until the connection goes away
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-time.After(time.Duration(rand.Int64N(int64(backoff)) + 1)):
+		case <-ctx.Done():
+			return
+		}
+		backoff = min(backoff*2, f.MaxBackoff)
+	}
+}
+
 func (f *Follower) follow(ctx context.Context, topic string) {
 	backoff := f.MinBackoff
 	for {
@@ -171,21 +210,80 @@ func (f *Follower) once(ctx context.Context, topic string) (progressed bool, err
 	if err != nil {
 		return false, err
 	}
-	stream, err := f.Leader.Replicate(ctx, &brokerpb.ReplicateRequest{Topic: topic, FromOffset: from})
+	stream, err := f.Leader.Replicate(ctx, &brokerpb.ReplicateRequest{Topic: topic, FromOffset: from, FollowerId: f.ID})
 	if err != nil {
 		return false, err
 	}
+
+	// tell the leader where we are, in the background so applying records
+	// never waits on it. Under load reports coalesce: the reporter only ever
+	// sends the latest offset, not one call per record.
+	rctx, stopReporter := context.WithCancel(ctx)
+	defer stopReporter()
+	rep := newReporter()
+	go rep.run(rctx, func(next uint64) {
+		_, err := f.Leader.ReportOffset(rctx, &brokerpb.ReportOffsetRequest{FollowerId: f.ID, Topic: topic, DurableNext: next})
+		if err != nil && rctx.Err() == nil {
+			log.Printf("replication: report %s@%d: %v", topic, next, err)
+		}
+	})
+	rep.set(from) // so the leader knows our position even before anything new arrives
+
 	for {
 		rec, err := stream.Recv()
 		if err != nil {
 			return progressed, err
 		}
 		// WriteAtOffset underneath refuses anything that isn't exactly the
-		// next offset, so a bug here shows up as an error, not a shifted log
+		// next offset, so a bug here shows up as an error, not a shifted log.
+		// ApplyReplicated returns once the record is as durable as this
+		// follower's -sync policy makes it, only then do we report it.
 		err = f.Broker.ApplyReplicated(topic, rec.GetOffset(), time.Unix(0, rec.GetTimeUnixNano()), rec.GetData())
 		if err != nil {
 			return progressed, err
 		}
+		rep.set(rec.GetOffset() + 1)
 		progressed = true
+	}
+}
+
+// reporter keeps the latest value and a 1-slot wakeup channel: set never
+// blocks, and however many sets happen while a report is in flight, the next
+// report just sends the newest one.
+type reporter struct {
+	mu     sync.Mutex
+	latest uint64
+	sent   uint64
+	has    bool
+	wake   chan struct{}
+}
+
+func newReporter() *reporter { return &reporter{wake: make(chan struct{}, 1)} }
+
+func (r *reporter) set(next uint64) {
+	r.mu.Lock()
+	r.latest, r.has = next, true
+	r.mu.Unlock()
+	select {
+	case r.wake <- struct{}{}:
+	default: // a wakeup is already pending, it'll pick up the latest
+	}
+}
+
+func (r *reporter) run(ctx context.Context, send func(uint64)) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.wake:
+		}
+		r.mu.Lock()
+		next, has := r.latest, r.has
+		r.mu.Unlock()
+		if !has || (next == r.sent && r.sent != 0) {
+			continue
+		}
+		send(next)
+		r.sent = next
 	}
 }
