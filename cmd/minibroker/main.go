@@ -19,6 +19,7 @@ import (
 	"github.com/BilalWarraich/minibroker/internal/acks"
 	"github.com/BilalWarraich/minibroker/internal/broker"
 	"github.com/BilalWarraich/minibroker/internal/commitlog"
+	"github.com/BilalWarraich/minibroker/internal/epoch"
 	"github.com/BilalWarraich/minibroker/internal/metrics"
 	"github.com/BilalWarraich/minibroker/internal/offsets"
 	"github.com/BilalWarraich/minibroker/internal/replication"
@@ -47,6 +48,7 @@ func main() {
 	followTLS := flag.Bool("follow-tls", false, "with -follow: use tls to reach the leader")
 	followerID := flag.String("follower-id", "", "with -follow: name this follower reports to the leader as (default: random)")
 	acksMode := flag.String("acks", "leader", "leader: ack a publish once the leader has it | all: once every connected follower has it too")
+	promote := flag.Bool("promote", false, "with -data-dir: make this (follower) data dir the new leader, bumping the epoch. Manual failover, see README")
 	acksTimeout := flag.Duration("acks-timeout", 5*time.Second, "with -acks all: how long a publish waits for followers before failing")
 	flag.Parse()
 
@@ -58,6 +60,9 @@ func main() {
 	}
 	if *acksMode == "all" && *dataDir == "" {
 		log.Fatal("-acks all needs -data-dir")
+	}
+	if *promote && (*dataDir == "" || *follow != "") {
+		log.Fatal("-promote needs -data-dir and no -follow")
 	}
 
 	syncPolicy, err := commitlog.ParseSyncPolicy(*syncFlag)
@@ -84,6 +89,12 @@ func main() {
 		ReadOnlyFollowerOf: *follow,
 	})
 
+	var ep *epoch.Store
+	var leaderEpoch uint64
+	if *dataDir != "" {
+		ep, leaderEpoch = setupEpoch(b, *dataDir, *follow != "", *promote)
+	}
+
 	// the follower is set up here so its lag can go into the metrics, it
 	// starts copying further down once everything is listening
 	var follower *replication.Follower
@@ -102,6 +113,7 @@ func main() {
 			Broker: b,
 			Token:  os.Getenv("MINIBROKER_TOKEN"), // same shared token as clients use
 			ID:     *followerID,
+			Epoch:  ep,
 		}
 		if *followTopics != "" {
 			follower.Topics = strings.Split(*followTopics, ",")
@@ -119,6 +131,7 @@ func main() {
 	srv := server.New(b)
 	srv.Acks = acks.New(*acksTimeout)
 	srv.AcksAll = *acksMode == "all"
+	srv.Epoch = leaderEpoch
 	if srv.AcksAll {
 		log.Printf("acks=all: publishes wait for every connected follower (timeout %v), and fail if none is connected", *acksTimeout)
 	}
@@ -207,5 +220,66 @@ func main() {
 		mctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = metricsSrv.Shutdown(mctx)
+	}
+}
+
+// setupEpoch works out this data dir's epoch and role, and refuses the two
+// ways an operator can fork a log by accident:
+//   - starting a follower's data dir as a leader without -promote
+//   - starting an old leader's data dir as a follower: it can have records
+//     at the end that the new leader never got, and following on top of them
+//     would mix two histories. There's no truncation (that's what raft does),
+//     so the fix is to start that follower on an empty data dir.
+//
+// Returns the epoch to serve as leader (0 for a follower).
+func setupEpoch(b *broker.Broker, dir string, following, promote bool) (*epoch.Store, uint64) {
+	ep, err := epoch.Open(dir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	logs, err := b.Logs()
+	if err != nil {
+		log.Fatal(err)
+	}
+	hasData := len(logs) > 0
+	st := ep.Get()
+
+	switch {
+	case promote:
+		// at least 2: even a follower that never got to see the old leader's
+		// epoch (1) must end up newer than it
+		st = epoch.State{Epoch: max(st.Epoch, 1) + 1, Role: epoch.Leader}
+		if err := ep.Set(st); err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("promoted to leader: %s", st)
+		return ep, st.Epoch
+
+	case following:
+		if st.Role == epoch.Leader && hasData {
+			log.Fatalf("%s was a leader's data dir (%s). It may have records the current leader never got, "+
+				"so it can't follow without forking the log: start the follower on an empty -data-dir", dir, st)
+		}
+		if st.Role != epoch.Follower {
+			st.Role = epoch.Follower
+			if err := ep.Set(st); err != nil {
+				log.Fatal(err)
+			}
+		}
+		return ep, 0
+
+	default:
+		if st.Role == epoch.Follower && hasData {
+			log.Fatalf("%s is a follower's data dir (%s): run it with -follow, or with -promote to make it the new leader", dir, st)
+		}
+		if st.Epoch == 0 {
+			st.Epoch = 1
+		}
+		st.Role = epoch.Leader
+		if err := ep.Set(st); err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("leader at %s", st)
+		return ep, st.Epoch
 	}
 }

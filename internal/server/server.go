@@ -23,6 +23,9 @@ type Server struct {
 	// once every connected follower has the record on disk.
 	Acks    *acks.Tracker
 	AcksAll bool
+	// Epoch is this leader's epoch (see internal/epoch). Followers that have
+	// already seen a newer one are refused: this broker is a stale leader.
+	Epoch uint64
 }
 
 func New(b *broker.Broker) *Server {

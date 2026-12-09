@@ -22,6 +22,9 @@ import (
 // the log, which already contains the dropped one (records are written before
 // they're delivered).
 func (s *Server) Replicate(req *brokerpb.ReplicateRequest, stream brokerpb.Broker_ReplicateServer) error {
+	if err := s.checkEpoch(req.GetEpoch()); err != nil {
+		return err
+	}
 	topic, next := req.GetTopic(), req.GetFromOffset()
 
 	end, err := s.b.NextOffset(topic)
@@ -109,7 +112,10 @@ func (s *Server) sendFromDisk(topic string, next *uint64, upto uint64, send func
 	return nil
 }
 
-func (s *Server) ListLogs(ctx context.Context, _ *brokerpb.ListLogsRequest) (*brokerpb.ListLogsResponse, error) {
+func (s *Server) ListLogs(ctx context.Context, req *brokerpb.ListLogsRequest) (*brokerpb.ListLogsResponse, error) {
+	if err := s.checkEpoch(req.GetEpoch()); err != nil {
+		return nil, err
+	}
 	logs, err := s.b.Logs()
 	if errors.Is(err, broker.ErrNotPersistent) {
 		return nil, status.Error(codes.FailedPrecondition, "replication needs the leader to run with -data-dir")
@@ -117,7 +123,7 @@ func (s *Server) ListLogs(ctx context.Context, _ *brokerpb.ListLogsRequest) (*br
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	resp := &brokerpb.ListLogsResponse{}
+	resp := &brokerpb.ListLogsResponse{Epoch: s.Epoch}
 	for _, l := range logs {
 		resp.Logs = append(resp.Logs, &brokerpb.LogInfo{Topic: l.Topic, NextOffset: l.NextOffset})
 	}
@@ -139,10 +145,28 @@ func (s *Server) FollowerSession(req *brokerpb.FollowerSessionRequest, stream br
 	if req.GetFollowerId() == "" {
 		return status.Error(codes.InvalidArgument, "follower_id is required")
 	}
+	if err := s.checkEpoch(req.GetEpoch()); err != nil {
+		return err
+	}
+	if err := stream.Send(&brokerpb.FollowerSessionEvent{Epoch: s.Epoch}); err != nil {
+		return err
+	}
 	if s.Acks != nil {
 		s.Acks.SessionOpened(req.GetFollowerId())
 		defer s.Acks.SessionClosed(req.GetFollowerId())
 	}
 	<-stream.Context().Done()
+	return nil
+}
+
+// checkEpoch fences off a stale leader. If a follower has already seen a
+// newer epoch, someone else was promoted after this broker, and anything we'd
+// send it could fork its log. Refusing also means a stale leader running
+// -acks all has no followers and can't acknowledge a single publish.
+func (s *Server) checkEpoch(followerEpoch uint64) error {
+	if followerEpoch > s.Epoch {
+		return status.Errorf(codes.FailedPrecondition,
+			"stale leader: this broker is at epoch %d, the follower has seen epoch %d (another broker was promoted)", s.Epoch, followerEpoch)
+	}
 	return nil
 }

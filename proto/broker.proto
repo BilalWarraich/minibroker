@@ -30,10 +30,15 @@ service Broker {
 
 message FollowerSessionRequest {
   string follower_id = 1;
+  // highest leader epoch the follower has seen. A leader with an older epoch
+  // refuses it: it's a stale leader that came back after a failover.
+  uint64 epoch = 2;
 }
 
-// nothing to say yet, the stream being open is the point
-message FollowerSessionEvent {}
+// sent once when the session opens, after that the stream being open is the point
+message FollowerSessionEvent {
+  uint64 epoch = 1; // the leader's epoch
+}
 
 message ReportOffsetRequest {
   string follower_id = 1;
@@ -44,7 +49,9 @@ message ReportOffsetRequest {
 
 message ReportOffsetResponse {}
 
-message ListLogsRequest {}
+message ListLogsRequest {
+  uint64 epoch = 1; // same as in FollowerSessionRequest
+}
 
 message LogInfo {
   string topic = 1;
@@ -53,6 +60,7 @@ message LogInfo {
 
 message ListLogsResponse {
   repeated LogInfo logs = 1;
+  uint64 epoch = 2; // the leader's epoch, followers adopt it
 }
 
 message ReplicateRequest {
@@ -60,6 +68,7 @@ message ReplicateRequest {
   uint64 from_offset = 2;
   // identifies the follower for acks=all; empty = an anonymous reader
   string follower_id = 3;
+  uint64 epoch = 4; // same as in FollowerSessionRequest
 }
 
 // a raw log record, the same offset and time it has on the leader

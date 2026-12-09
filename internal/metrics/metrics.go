@@ -59,6 +59,7 @@ var (
 	followBehindDesc  = prometheus.NewDesc("minibroker_follower_subjects_behind", "subjects where the leader has records the follower doesn't yet", nil, nil)
 	followSubjectsDsc = prometheus.NewDesc("minibroker_follower_subjects", "subjects being followed", nil, nil)
 	followUpDesc      = prometheus.NewDesc("minibroker_follower_leader_reachable", "1 if the last poll of the leader worked", nil, nil)
+	followStaleDesc   = prometheus.NewDesc("minibroker_follower_stale_leader", "1 if the leader refused us for being older than an epoch we've seen", nil, nil)
 )
 
 // FollowerCollector exposes replication lag. Like the rest, no topic labels:
@@ -76,6 +77,7 @@ func (c followerCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- followBehindDesc
 	ch <- followSubjectsDsc
 	ch <- followUpDesc
+	ch <- followStaleDesc
 }
 
 func (c followerCollector) Collect(ch chan<- prometheus.Metric) {
@@ -88,4 +90,9 @@ func (c followerCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(followBehindDesc, prometheus.GaugeValue, float64(st.SubjectsBehind))
 	ch <- prometheus.MustNewConstMetric(followSubjectsDsc, prometheus.GaugeValue, float64(st.Subjects))
 	ch <- prometheus.MustNewConstMetric(followUpDesc, prometheus.GaugeValue, up)
+	stale := 0.0
+	if st.StaleLeader {
+		stale = 1
+	}
+	ch <- prometheus.MustNewConstMetric(followStaleDesc, prometheus.GaugeValue, stale)
 }

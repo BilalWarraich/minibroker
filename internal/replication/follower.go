@@ -8,12 +8,16 @@ import (
 	"encoding/hex"
 	"log"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/BilalWarraich/minibroker/gen/brokerpb"
 	"github.com/BilalWarraich/minibroker/internal/broker"
+	"github.com/BilalWarraich/minibroker/internal/epoch"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 type Follower struct {
@@ -26,6 +30,9 @@ type Follower struct {
 	Token string
 	// ID identifies this follower to the leader (for acks=all). Default: random.
 	ID string
+	// Epoch remembers the newest leader epoch seen, it's sent with every call
+	// so a stale leader refuses us. nil = don't care (tests, epoch 0).
+	Epoch *epoch.Store
 
 	MinBackoff, MaxBackoff time.Duration
 	// how often to ask the leader for its subjects and offsets (discovery + lag)
@@ -43,6 +50,7 @@ type Stats struct {
 	SubjectsBehind  int    // of those, how many the leader has more records for
 	LagRecords      uint64 // sum over subjects of leader next offset - local next offset
 	LeaderReachable bool   // last ListLogs call worked
+	StaleLeader     bool   // the leader refused us: it's older than an epoch we've seen
 	LastPoll        time.Time
 }
 
@@ -115,14 +123,45 @@ func (f *Follower) Run(ctx context.Context) {
 	}
 }
 
-func (f *Follower) poll(ctx context.Context, start func(string)) {
-	resp, err := f.Leader.ListLogs(ctx, &brokerpb.ListLogsRequest{})
+func (f *Follower) epoch() uint64 {
+	if f.Epoch == nil {
+		return 0
+	}
+	return f.Epoch.Get().Epoch
+}
+
+// adopt takes on the leader's epoch when it's newer than ours (the leader we
+// follow was promoted after we last saw one).
+func (f *Follower) adopt(leaderEpoch uint64) {
+	if f.Epoch == nil {
+		return
+	}
+	changed, err := f.Epoch.Raise(leaderEpoch)
 	if err != nil {
+		log.Printf("replication: saving epoch %d: %v", leaderEpoch, err)
+	} else if changed {
+		log.Printf("replication: leader is at epoch %d, adopted it", leaderEpoch)
+	}
+}
+
+func isStale(err error) bool {
+	return status.Code(err) == codes.FailedPrecondition && strings.Contains(status.Convert(err).Message(), "stale leader")
+}
+
+func (f *Follower) poll(ctx context.Context, start func(string)) {
+	resp, err := f.Leader.ListLogs(ctx, &brokerpb.ListLogsRequest{Epoch: f.epoch()})
+	if err != nil {
+		stale := isStale(err)
+		if stale {
+			log.Printf("replication: %v", status.Convert(err).Message())
+		}
 		f.mu.Lock()
 		f.stats.LeaderReachable = false
+		f.stats.StaleLeader = stale
 		f.mu.Unlock()
 		return
 	}
+	f.adopt(resp.GetEpoch())
 	if len(f.Topics) == 0 {
 		for _, l := range resp.GetLogs() {
 			start(l.GetTopic())
@@ -149,6 +188,7 @@ func (f *Follower) poll(ctx context.Context, start func(string)) {
 	}
 	f.mu.Lock()
 	f.stats.LeaderReachable = true
+	f.stats.StaleLeader = false
 	f.stats.LagRecords = lag
 	f.stats.SubjectsBehind = behind
 	f.stats.LastPoll = time.Now()
@@ -160,11 +200,15 @@ func (f *Follower) poll(ctx context.Context, start func(string)) {
 func (f *Follower) session(ctx context.Context) {
 	backoff := f.MinBackoff
 	for {
-		stream, err := f.Leader.FollowerSession(ctx, &brokerpb.FollowerSessionRequest{FollowerId: f.ID})
+		stream, err := f.Leader.FollowerSession(ctx, &brokerpb.FollowerSessionRequest{FollowerId: f.ID, Epoch: f.epoch()})
 		if err == nil {
-			backoff = f.MinBackoff
+			var ev *brokerpb.FollowerSessionEvent
 			for err == nil {
-				_, err = stream.Recv() // blocks until the connection goes away
+				ev, err = stream.Recv() // first one has the leader's epoch, then blocks until the connection goes away
+				if err == nil {
+					backoff = f.MinBackoff
+					f.adopt(ev.GetEpoch())
+				}
 			}
 		}
 		if ctx.Err() != nil {
@@ -210,7 +254,7 @@ func (f *Follower) once(ctx context.Context, topic string) (progressed bool, err
 	if err != nil {
 		return false, err
 	}
-	stream, err := f.Leader.Replicate(ctx, &brokerpb.ReplicateRequest{Topic: topic, FromOffset: from, FollowerId: f.ID})
+	stream, err := f.Leader.Replicate(ctx, &brokerpb.ReplicateRequest{Topic: topic, FromOffset: from, FollowerId: f.ID, Epoch: f.epoch()})
 	if err != nil {
 		return false, err
 	}
