@@ -44,9 +44,23 @@ func freePort(t *testing.T) string {
 	return l.Addr().String()
 }
 
-func startBroker(t *testing.T, addr, dataDir string) *exec.Cmd {
+func startBroker(t *testing.T, addr, dataDir string, extra ...string) *exec.Cmd {
 	t.Helper()
-	cmd := exec.Command(binary, "-addr", addr, "-metrics-addr=", "-data-dir", dataDir, "-sync", "always")
+	args := append([]string{"-addr", addr, "-metrics-addr=", "-data-dir", dataDir, "-sync", "always"}, extra...)
+	cmd := exec.Command(binary, args...)
+	// keep its log around for when a test fails
+	logf, err := os.Create(filepath.Join(t.TempDir(), "broker.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = logf
+	t.Cleanup(func() {
+		logf.Close()
+		if t.Failed() {
+			b, _ := os.ReadFile(logf.Name())
+			t.Logf("log of broker %s %v:\n%s", addr, extra, b)
+		}
+	})
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
