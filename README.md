@@ -12,6 +12,7 @@ Publishers send messages to a subject, subscribers get them through a gRPC serve
 either live or starting from any offset in the log.
 
 - [Storage: the commit log](#storage-the-commit-log) — on-disk format, recovery, fsync, group commit, what's guaranteed
+- [Replication](#replication) — followers, acks=all, manual failover with epoch fencing
 - [How it works](#how-it-works) — fan-out, backpressure, wildcards, replay
 - [Performance](#performance) — benchmarks for the log and the broker
 
@@ -121,7 +122,7 @@ mbctl -group billing sub orders.created      # resumes after the group's last ac
 **Limits, honestly:**
 - `kill -9` can't produce a torn write (each record is a single `write`), only a power cut or
   kernel crash can. That path is tested by writing torn data directly, not by pulling a plug.
-- Single node, no replication. A dead disk is lost data.
+- On its own a broker is a single copy: a dead disk is lost data. See [Replication](#replication).
 - Live subscribers can get a message before it's fsynced (the publisher's ack waits, delivery
   doesn't). Kafka avoids that with a high watermark; here it's documented, not solved.
 - Offsets work on exact subjects. Wildcard subscriptions are live (plus the in-memory replay).
@@ -130,11 +131,23 @@ mbctl -group billing sub orders.created      # resumes after the group's last ac
 - The index is dense (4 bytes per record) and read into memory. Kafka uses a sparse,
   mmapped index instead.
 
-## Replication (in progress)
+## Replication
 
 A broker started with `-follow <leader>` is a read-only follower: it copies the leader's subject logs,
 record by record, with the **same offsets and timestamps**, so its segment files end up byte-for-byte
-identical to the leader's.
+identical to the leader's. One leader, any number of followers, failover is manual.
+
+```
+                 Publish                    leader (epoch 2)                       follower
+  client ─────────────────────────►  ┌───────────────────────┐   Replicate(topic, from, epoch)   ┌──────────────────┐
+         ◄───────── ack ───────────  │ commit log per subject │ ─────── records, in order ──────► │ WriteAtOffset    │
+           (acks=all: only once       │                        │                                  │ (same offsets)   │
+            every follower has it)    │ acks tracker           │ ◄── ReportOffset(durable next) ── │ reporter / topic │
+                                      │                        │ ◄── FollowerSession (held open) ─ │                  │
+                                      │                        │ ◄── ListLogs every 2s ─────────── │ discovery + lag  │
+                                      └───────────────────────┘                                  └──────────────────┘
+                                        data/epoch: "2 leader"                                     data/epoch: "2 follower"
+```
 
 ```
 minibroker -data-dir ./leader                                        # leader on :50051
@@ -196,8 +209,73 @@ the same ext4 disk:
 
 The extra cost is a round trip to the follower plus, with `sync=always`, the follower's own fsync.
 
-Not done yet: no failover. If the leader dies, followers keep their data but nobody takes over;
-a manual failover procedure is next.
+### Failover (manual) and epochs
+
+There's no automatic failover. If the leader dies, a person (or a script) promotes a follower:
+
+```
+# 1. make sure the old leader is really dead (or at least not reachable by clients)
+# 2. stop the follower and start it again on the same data dir with -promote
+minibroker -addr :50052 -data-dir ./follower -promote
+# 3. point clients (and any other followers, with -follow) at it
+minibroker -addr :50053 -data-dir ./follower-2 -follow localhost:50052
+```
+
+It carries on exactly where its log ends. With `acks=all` that's at least everything the old
+leader acknowledged (`e2e/TestFailover` checks it with real processes and `kill -9`).
+
+**Epochs.** Each data dir has a tiny `epoch` file, `"<n> <role>"`, replaced atomically like the
+consumer offsets. A new leader starts at epoch 1, `-promote` bumps it by one. Followers send the
+highest epoch they've seen with every call and adopt the leader's if it's newer. That's for the
+case that actually bites: **the old leader comes back** (a supervisor restarts it, a network
+partition heals) and still thinks it's the leader.
+
+- A leader refuses any follower that has seen a newer epoch (`FAILED_PRECONDITION`, "stale
+  leader"), so a follower that was pointed back at it by mistake won't copy a forked history.
+  The follower shows it in `minibroker_follower_stale_leader`.
+- So with `-acks all` a stale leader has nobody to wait for and **can't acknowledge a single
+  publish**. That's the fencing. With `acks=leader` it would still happily accept writes on its
+  own; nothing on that node knows better. That's one more reason acks=all is the mode for data
+  you care about.
+- Starting a follower's data dir as a leader without `-promote` refuses to start, and so does
+  starting an **old leader's data dir as a follower**: its log can end with records that were
+  written but never replicated (no ack went out for them), and the new leader has since written
+  different records at those offsets. Following on top would mix two histories. Real systems
+  truncate the divergent tail (Kafka with its leader epoch cache, raft by comparing log terms);
+  here the old leader rejoins on an **empty** data dir and copies everything again.
+
+**What's guaranteed and how it's tested**
+
+| guarantee | test |
+|---|---|
+| a follower's log has the leader's records at the same offsets, nothing missing or shifted | `TestFollowerCopiesLog`, `TestReplicateStreamHasNoGaps` (1-message buffer, ~99% of live messages dropped and refilled from disk) |
+| a follower ahead of the leader is refused (diverged logs) | `TestReplicateRefusesFollowerAhead` |
+| replication resumes after a follower restart, a leader restart or a dropped connection | `TestFollowerResumesAfterRestart`, `TestFollowerSurvivesLeaderRestart` |
+| subjects created later are picked up | `TestFollowerDiscoversNewSubjects` |
+| followers never take writes | `TestFollowerIsReadOnly` |
+| with acks=all, a publish only returns once the follower has the record | `TestAcksAllWaitsForFollower` |
+| with acks=all and no follower, publishes fail instead of silently keeping one copy | `TestAcksAllNoFollowerFailsFast`, `TestAcksAllFollowerGoesAway`, `TestAcksAllTimesOut` |
+| **kill -9 the leader under acks=all: every acknowledged publish is on the follower**, with the same data at the same offset | `e2e/TestFailover` (real binaries, 4 publishing clients) |
+| a promoted follower continues at the right offset | `e2e/TestFailover` |
+| an old leader's data dir can't become a follower | `e2e/TestFailover` |
+| a stale leader is fenced: followers that have seen a newer epoch refuse it, it can't ack | `TestStaleLeaderIsFenced`, `e2e/TestFailover` |
+| followers adopt a newer leader epoch | `TestFollowerAdoptsLeaderEpoch` |
+
+**Limits, honestly:**
+- **No automatic failover, no consensus.** Someone has to decide the leader is dead and run
+  `-promote`, and nothing stops two people promoting two followers at once (both would be epoch
+  N+1). Doing it safely needs the nodes to *agree*: leader election with a majority vote, and a
+  rule for which log wins. That's [raft](https://raft.github.io/), and it'd be the next step:
+  terms are the same idea as these epochs, but the election makes them unique, and raft's log
+  matching lets an old leader **truncate** its divergent tail instead of starting from empty.
+  With only two nodes there's no majority after one dies, so a raft version needs three.
+- Fencing goes through the followers. With `acks=leader`, a stale leader that clients can still
+  reach will take writes that are lost when someone notices. Clients don't check epochs.
+- Before a follower's first contact with a promoted leader it still has the old epoch. It adopts
+  the new one within one poll (2s) or as soon as its session opens.
+- "Connected" is an open grpc stream. A silent network partition only shows up once grpc
+  keepalives notice, which aren't tuned here, so an acks=all publish can wait for the timeout.
+- Live subscribers on the leader can see a record before followers have it (no high watermark yet).
 
 ## How it works
 
@@ -348,7 +426,7 @@ Flags: `-addr` (`:50051`), `-buffer` per-subscriber buffer (64), `-max-drops` (1
 `-metrics-addr` (`:9090`), `-data-dir` (empty = in memory), `-sync` (`always` / `interval` / `never`),
 `-segment-bytes` (16MB), `-retention-bytes` (per subject, 0 = keep all),
 `-follow` (leader address, makes this broker a read-only follower), `-follow-topics` (comma separated,
-empty = every subject), `-follow-tls`, `-follower-id`, `-acks` (`leader` / `all`), `-acks-timeout` (5s).
+empty = every subject), `-follow-tls`, `-follower-id`, `-acks` (`leader` / `all`), `-acks-timeout` (5s), `-promote` (make a follower's data dir the new leader, see [Failover](#failover-manual-and-epochs)).
 
 `mbctl` flags: `-addr`, `-tls`, `-replay N`, `-from OFFSET`, `-group NAME`.
 
@@ -409,11 +487,14 @@ make proto
 ```
 make test                                              # everything, with -race
 go test -run Crash -v ./internal/commitlog/             # kill -9 a writer, check every acked record
-go test -v ./e2e/                                       # build the broker, kill -9 it mid-publish
+go test -v ./e2e/                                       # build the broker, kill -9 it mid-publish,
+                                                        # kill -9 a leader under acks=all and fail over
 go test -run xxx -bench . ./internal/commitlog/         # fsync policies, group commit
 ```
 
 ## Maybe later
+
+- raft: leader election by majority and log truncation instead of manual `-promote`
 
 - only deliver records to subscribers once they're durable (a high watermark)
 - sparse, mmapped index instead of a dense in-memory one
