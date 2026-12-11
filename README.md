@@ -104,6 +104,28 @@ mbctl -from 0 sub orders.created             # everything from offset 0, then li
 mbctl -group billing sub orders.created      # resumes after the group's last ack
 ```
 
+**High watermark.** A record is in the log as soon as it's written, but subscribers only get it
+once it's *committed*: below the subject's high watermark, which is "fsynced" with `sync=always`
+(and with `-acks all` also "on every connected follower", see [acks=all](#acksall)). Until then it
+waits in a small per-subject queue (past 4096 records it's read back from disk instead), and when
+the watermark moves everything it passed goes out in offset order. Catch-up reads (`-from`) stop
+at the watermark too. Without this, a subscriber could act on a message that a power cut then
+takes back, a "dirty read". Kafka does the same, consumers only see up to the high watermark.
+
+Publishers still never wait for slow subscribers (delivery stays a non-blocking send), and the
+publisher's ack time doesn't change, it was already waiting for the fsync. What changes is when
+subscribers see a message, one publish at a time, 256 bytes:
+
+| | before | with the watermark |
+|---|---|---|
+| `sync=interval` | ~6 µs | ~6 µs (nothing to wait for) |
+| `sync=always` | ~35 µs (before the fsync!) | ~130 µs (after the fsync) |
+| `-acks all` (leader subscriber, grpc publish) | ~120 µs (before the follower had it) | ~270 µs (after the follower confirmed) |
+
+The fsync here was ~120 µs (a faster disk than the table further up), so with `sync=always`
+subscribers now wait about one fsync longer. That's the price of never reading something that
+can still disappear.
+
 **What's guaranteed and how it's tested**
 
 | guarantee | test |
@@ -116,6 +138,10 @@ mbctl -group billing sub orders.created      # resumes after the group's last ac
 | a failed fsync stops all writes | `TestFsyncFailureStopsWrites` |
 | subscribing from an offset while publishers keep going: every offset exactly once, in order | `TestSubscribeFromNoGapsNoDupes` |
 | live subscribers see a subject's offsets in order with concurrent publishers | `TestLiveOffsetsInOrder` |
+| nobody gets a record before its fsync finished, live or catching up | `TestNothingDeliveredBeforeFsync` (fsync held up on purpose) |
+| a record whose fsync failed is never delivered | `TestFailedFsyncNeverDelivered` |
+| under load with random fsync times: every subscriber gets every offset once, in order, never one that isn't durable yet | `TestWatermarkUnderLoad` |
+| more than 4096 held-back records still come out in order (read back from disk) | `TestCommitLimitHoldsBack` |
 | un-acked messages come back to the group after a reconnect | `server/TestConsumerGroupResumesAfterLastAck` |
 | subjects can't escape the data dir (`../../etc`) | `TestBadSubjectsRejected` |
 
@@ -123,8 +149,9 @@ mbctl -group billing sub orders.created      # resumes after the group's last ac
 - `kill -9` can't produce a torn write (each record is a single `write`), only a power cut or
   kernel crash can. That path is tested by writing torn data directly, not by pulling a plug.
 - On its own a broker is a single copy: a dead disk is lost data. See [Replication](#replication).
-- Live subscribers can get a message before it's fsynced (the publisher's ack waits, delivery
-  doesn't). Kafka avoids that with a high watermark; here it's documented, not solved.
+- There's no watermark checkpoint file: after a restart everything in the log counts as
+  committed, including records written just before a crash whose publish was never acked (with
+  `-acks all`, ones the follower never got). Kafka checkpoints the high watermark for this.
 - Offsets work on exact subjects. Wildcard subscriptions are live (plus the in-memory replay).
 - Every `Ack` is an fsync. Real systems batch commits (e.g. every second), trading a few
   redeliveries after a crash for throughput.
@@ -209,6 +236,13 @@ the same ext4 disk:
 
 The extra cost is a round trip to the follower plus, with `sync=always`, the follower's own fsync.
 
+The [high watermark](#storage-the-commit-log) follows the same rule: with `-acks all`, subscribers
+on the leader only get a record once every connected follower has written it, so a leader crash
+can't take back something a consumer already acted on. Followers themselves read *past* the
+watermark (`SubscribeUncommitted`), they have to: the watermark is waiting for them. With no
+follower connected nothing new gets committed, so leader subscribers wait, the same choice as
+failing the publish.
+
 ### Failover (manual) and epochs
 
 There's no automatic failover. If the leader dies, a person (or a script) promotes a follower:
@@ -260,6 +294,8 @@ partition heals) and still thinks it's the leader.
 | an old leader's data dir can't become a follower | `e2e/TestFailover` |
 | a stale leader is fenced: followers that have seen a newer epoch refuse it, it can't ack | `TestStaleLeaderIsFenced`, `e2e/TestFailover` |
 | followers adopt a newer leader epoch | `TestFollowerAdoptsLeaderEpoch` |
+| with acks=all, a leader subscriber only gets records the follower already has | `TestAcksAllSubscribersSeeOnlyReplicated` |
+| a record no follower confirmed is never delivered on the leader | `TestAcksAllUnconfirmedNeverDelivered` |
 
 **Limits, honestly:**
 - **No automatic failover, no consensus.** Someone has to decide the leader is dead and run
@@ -275,7 +311,9 @@ partition heals) and still thinks it's the leader.
   the new one within one poll (2s) or as soon as its session opens.
 - "Connected" is an open grpc stream. A silent network partition only shows up once grpc
   keepalives notice, which aren't tuned here, so an acks=all publish can wait for the timeout.
-- Live subscribers on the leader can see a record before followers have it (no high watermark yet).
+- A follower's own subscribers see what's durable on *that* follower, which can be ahead of the
+  leader's watermark (with several followers, one may have a record the others don't yet). Kafka
+  sends the leader's high watermark along with the records; that's a small next step here.
 
 ## How it works
 
@@ -496,7 +534,8 @@ go test -run xxx -bench . ./internal/commitlog/         # fsync policies, group 
 
 - raft: leader election by majority and log truncation instead of manual `-promote`
 
-- only deliver records to subscribers once they're durable (a high watermark)
+- send the leader's watermark to followers, so their subscribers see the same committed point
+- checkpoint the watermark to disk
 - sparse, mmapped index instead of a dense in-memory one
 - batch consumer acks
 - a trie for wildcard subscriptions instead of checking every pattern on each publish
