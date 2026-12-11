@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -53,6 +54,11 @@ type Options struct {
 	// follower. Publish is refused then: the follower's logs must only ever
 	// get records from the leader, or the offsets would fork.
 	ReadOnlyFollowerOf string
+	// CommitLimit, when set, caps the high watermark of a subject: subscribers
+	// only get records below it. The server sets it with acks=all to "what
+	// every connected follower has", so readers never see a record that a
+	// leader crash could still take away.
+	CommitLimit func(subject string) uint64
 }
 
 // Locking:
@@ -62,6 +68,12 @@ type Options struct {
 //   - with persistence, subjectLog.mu serializes write+deliver for one subject
 //     so subscribers see offsets in order.
 //   - lock order: b.mu, then subjectLog.mu, then topic.mu. Never the other way.
+//
+// High watermark (only with persistence): a record is written to the log
+// right away but subscribers only get it once it's safe, i.e. below the
+// subject's watermark = min(fsynced, CommitLimit). Until then it waits in
+// subjectLog.pending. Followers are the exception, they read "raw" (b.raw):
+// with acks=all the watermark waits for them, so they can't wait for it.
 type Broker struct {
 	opts Options
 
@@ -70,7 +82,10 @@ type Broker struct {
 	// wildcard subscriptions ("orders.*"), keyed by pattern. Publish has to check
 	// every one of these, fine for a handful, wouldn't scale to thousands
 	patterns map[string]*topic
-	closed   bool
+	// replication streams: get records as soon as they're written, not when
+	// they're committed. keyed by subject
+	raw    map[string]*topic
+	closed bool
 
 	nextSubID atomic.Uint64
 	nextMsgID atomic.Uint64 // doubles as the "published" counter
@@ -91,7 +106,18 @@ type Broker struct {
 type subjectLog struct {
 	mu  sync.Mutex
 	log *commitlog.Log
+	// hw: the high watermark. Every offset below it has been handed to
+	// subscribers, nothing at or above it has. Only goes up.
+	hw uint64
+	// records written but not below hw yet, offsets hw, hw+1, ... in order.
+	// Capped (a follower outage with acks=all can stall hw for a while), past
+	// the cap they're read back from disk when hw moves.
+	pending []Message
+	// publishers waiting to hear how many subscribers got their record
+	waiting map[uint64]*counts
 }
+
+const maxPending = 4096
 
 type topic struct {
 	mu   sync.Mutex
@@ -123,8 +149,17 @@ func New(opts Options) *Broker {
 		opts:     opts,
 		topics:   make(map[string]*topic),
 		patterns: make(map[string]*topic),
+		raw:      make(map[string]*topic),
 	}
 }
+
+type subKind int
+
+const (
+	exact   subKind = iota // b.topics
+	pattern                // b.patterns
+	raw                    // b.raw, replication
+)
 
 type Subscription struct {
 	id     uint64
@@ -132,8 +167,8 @@ type Subscription struct {
 	t      *topic
 	ch     chan Message
 	b      *Broker
-	wild   bool // lives in b.patterns instead of b.topics
-	drops  int  // consecutive, guarded by t.mu
+	kind   subKind
+	drops  int // consecutive, guarded by t.mu
 	kicked bool
 	once   sync.Once
 }
@@ -161,17 +196,27 @@ func (s *Subscription) Close() {
 	s.t.mu.Unlock()
 
 	// only drop the topic if it's still the one we belong to
-	m := b.topicMap(s.wild)
+	m := b.topicMap(s.kind)
 	if empty && m[s.topic] == s.t {
 		b.retireTopic(m, s.topic, s.t)
 	}
 }
 
-func (b *Broker) topicMap(wild bool) map[string]*topic {
-	if wild {
+func (b *Broker) topicMap(k subKind) map[string]*topic {
+	switch k {
+	case pattern:
 		return b.patterns
+	case raw:
+		return b.raw
 	}
 	return b.topics
+}
+
+func kindOf(wild bool) subKind {
+	if wild {
+		return pattern
+	}
+	return exact
 }
 
 // Subscribe to an exact subject ("orders.created") or a pattern ("orders.*", "orders.>").
@@ -195,7 +240,7 @@ func (b *Broker) SubscribeReplay(name string, replay int) (*Subscription, error)
 	if !wild && !validSubject(name) {
 		return nil, ErrBadSubject
 	}
-	s := b.newSubLocked(name, wild)
+	s := b.newSubLocked(name, kindOf(wild))
 	// we hold b.mu for writing, and every Publish holds it for reading the whole
 	// time, so no publish can sneak in between taking the history and registering
 	// the sub: each message is either replayed or delivered live, never both or neither
@@ -209,8 +254,8 @@ func (b *Broker) SubscribeReplay(name string, replay int) (*Subscription, error)
 
 // newSubLocked makes a subscription and its topic entry, not registered yet.
 // needs b.mu held for writing.
-func (b *Broker) newSubLocked(name string, wild bool) *Subscription {
-	m := b.topicMap(wild)
+func (b *Broker) newSubLocked(name string, k subKind) *Subscription {
+	m := b.topicMap(k)
 	t := m[name]
 	if t == nil {
 		t = &topic{subs: make(map[uint64]*Subscription)}
@@ -222,7 +267,7 @@ func (b *Broker) newSubLocked(name string, wild bool) *Subscription {
 		t:     t,
 		ch:    make(chan Message, b.opts.BufferSize),
 		b:     b,
-		wild:  wild,
+		kind:  k,
 	}
 }
 
@@ -241,9 +286,24 @@ func (b *Broker) registerLocked(s *Subscription) {
 // registers the live subscription right there, otherwise it lets go, reads the
 // few new records and tries again.
 //
+// Only committed records (below the high watermark) are handed out, the
+// catch-up reads up to hw and live delivery continues from there.
+//
 // A `from` older than what retention kept starts at the oldest record; one
-// past the end just starts live.
+// past the watermark just starts live from the watermark.
 func (b *Broker) SubscribeFrom(name string, from uint64, deliver func(Message) error) (*Subscription, error) {
+	return b.subscribeFrom(name, from, deliver, false)
+}
+
+// SubscribeUncommitted is SubscribeFrom for replication: it reads up to the
+// end of the log and then gets records as soon as they're written, before
+// they're committed. Followers have to, with acks=all the watermark is waiting
+// for them.
+func (b *Broker) SubscribeUncommitted(name string, from uint64, deliver func(Message) error) (*Subscription, error) {
+	return b.subscribeFrom(name, from, deliver, true)
+}
+
+func (b *Broker) subscribeFrom(name string, from uint64, deliver func(Message) error, uncommitted bool) (*Subscription, error) {
 	if b.opts.DataDir == "" {
 		return nil, ErrNotPersistent
 	}
@@ -258,12 +318,27 @@ func (b *Broker) SubscribeFrom(name string, from uint64, deliver func(Message) e
 		return nil, err
 	}
 
+	// where reading has to stop: the end of the log for followers, the
+	// watermark for everyone else
+	limit := func() uint64 {
+		if uncommitted {
+			return sl.log.NextOffset()
+		}
+		sl.mu.Lock()
+		defer sl.mu.Unlock()
+		return sl.hw
+	}
+	kind := exact
+	if uncommitted {
+		kind = raw
+	}
+
 	next := from
 	for {
 		if oldest := sl.log.OldestOffset(); next < oldest {
 			next = oldest
 		}
-		end := sl.log.NextOffset()
+		end := limit()
 		if next > end {
 			next = end
 		}
@@ -292,8 +367,10 @@ func (b *Broker) SubscribeFrom(name string, from uint64, deliver func(Message) e
 			b.mu.Unlock()
 			return nil, ErrClosed
 		}
-		if sl.log.NextOffset() == next {
-			s := b.newSubLocked(name, false)
+		// publishes write and advance the watermark under b.mu's read lock,
+		// so with the write lock neither can move: no gap, no duplicate
+		if limit() == next {
+			s := b.newSubLocked(name, kind)
 			b.registerLocked(s)
 			b.mu.Unlock()
 			return s, nil
@@ -317,7 +394,9 @@ func (b *Broker) subjectLog(name string) (*subjectLog, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open log for %q: %w", name, err)
 	}
-	sl := &subjectLog{log: l}
+	// what's already in the log when we open it counts as committed (there's
+	// no watermark checkpoint file, after a restart all of it is readable)
+	sl := &subjectLog{log: l, hw: l.DurableNext(), waiting: make(map[uint64]*counts)}
 	b.logs.Store(name, sl)
 	return sl, nil
 }
@@ -359,6 +438,15 @@ func (t *topic) remove(s *Subscription) {
 // Publish never blocks on a slow subscriber. If a subscriber's buffer is full the
 // message is dropped for that subscriber only.
 func (b *Broker) Publish(name string, data []byte) (msg Message, delivered, dropped int, err error) {
+	return b.PublishWait(name, data, nil)
+}
+
+// PublishWait is Publish with one more thing to wait for before the record
+// counts as acknowledged: the server passes the acks=all wait for followers.
+// It runs without any broker lock held. delivered/dropped are for this
+// record, counted when the watermark passed it (0 if that hasn't happened by
+// the time we return, e.g. the wait failed).
+func (b *Broker) PublishWait(name string, data []byte, wait func(Message) error) (msg Message, delivered, dropped int, err error) {
 	if isPattern(name) {
 		return msg, 0, 0, ErrWildcardInPub
 	}
@@ -376,45 +464,150 @@ func (b *Broker) Publish(name string, data []byte) (msg Message, delivered, drop
 	}
 
 	b.mu.RLock()
-	defer b.mu.RUnlock()
 	if b.closed {
+		b.mu.RUnlock()
 		return msg, 0, 0, ErrClosed
 	}
-
 	if b.opts.DataDir == "" {
 		delivered, dropped = b.deliverAll(name, msg)
+		b.mu.RUnlock()
 		return msg, delivered, dropped, nil
 	}
 
-	// persistent: write and deliver under the subject's lock so live
-	// subscribers get offsets in order, then wait for the disk outside it so
-	// concurrent publishers to this subject can share an fsync
 	sl, err := b.subjectLog(name)
 	if err != nil {
+		b.mu.RUnlock()
 		return msg, 0, 0, err
 	}
+	// write under the subject's lock so offsets and pending stay in order.
+	// followers get it now, subscribers once it's committed
 	sl.mu.Lock()
 	off, err := sl.log.Write(data, msg.PublishedAt)
 	if err != nil {
 		sl.mu.Unlock()
+		b.mu.RUnlock()
 		return msg, 0, 0, err
 	}
 	msg.Offset, msg.Persisted = off, true
-	delivered, dropped = b.deliverAll(name, msg)
+	b.deliverRaw(name, msg)
+	sl.queueLocked(msg)
+	c := &counts{}
+	sl.waiting[off] = c
 	sl.mu.Unlock()
+	b.mu.RUnlock()
 
-	// note: live subscribers may already have it before it's durable (like
-	// reading uncommitted data). The publisher only gets its ack after.
-	if err := sl.log.WaitDurable(off); err != nil {
-		return msg, delivered, dropped, err
+	// wait for the disk (and followers) without holding any broker lock, so
+	// subscribing and other publishes don't line up behind an fsync. Other
+	// publishers to this subject share the fsync (group commit).
+	err = sl.log.WaitDurable(off)
+	if err == nil && wait != nil {
+		err = wait(msg)
 	}
-	return msg, delivered, dropped, nil
+	b.mu.RLock()
+	if !b.closed {
+		b.advanceLocked(name, sl)
+	}
+	sl.mu.Lock()
+	delete(sl.waiting, off)
+	delivered, dropped = int(c.delivered), int(c.dropped)
+	sl.mu.Unlock()
+	b.mu.RUnlock()
+	return msg, delivered, dropped, err
+}
+
+// queueLocked keeps a just-written record until the watermark passes it.
+// needs sl.mu.
+func (sl *subjectLog) queueLocked(msg Message) {
+	if len(sl.pending) < maxPending && msg.Offset == sl.hw+uint64(len(sl.pending)) {
+		sl.pending = append(sl.pending, msg)
+	}
+	// else it's read back from disk in advanceLocked
+}
+
+// Advance recomputes a subject's watermark and delivers whatever is now
+// committed. The server calls it when a follower reports progress.
+func (b *Broker) Advance(name string) {
+	if b.opts.DataDir == "" || !validSubject(name) {
+		return
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return
+	}
+	if v, ok := b.logs.Load(name); ok {
+		b.advanceLocked(name, v.(*subjectLog))
+	}
+}
+
+// AdvanceAll is Advance for every open subject, for when the set of
+// followers changed (one leaving can let the watermark move).
+func (b *Broker) AdvanceAll() {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return
+	}
+	b.logs.Range(func(k, v any) bool {
+		b.advanceLocked(k.(string), v.(*subjectLog))
+		return true
+	})
+}
+
+// advanceLocked moves hw up to min(durable, CommitLimit) and delivers
+// everything it passes, in offset order. needs b.mu held for reading.
+func (b *Broker) advanceLocked(name string, sl *subjectLog) {
+	sl.mu.Lock()
+	defer sl.mu.Unlock()
+	target := sl.log.DurableNext()
+	if b.opts.CommitLimit != nil {
+		target = min(target, b.opts.CommitLimit(name))
+	}
+	for sl.hw < target {
+		var msg Message
+		if len(sl.pending) > 0 {
+			msg = sl.pending[0]
+			sl.pending[0] = Message{} // let the data go
+			sl.pending = sl.pending[1:]
+		} else {
+			// went past maxPending, read it back
+			r, err := sl.log.Read(sl.hw)
+			if err != nil {
+				log.Printf("broker: %s@%d: reading back for delivery: %v", name, sl.hw, err)
+				return // try again next time
+			}
+			msg = Message{ID: b.nextMsgID.Load(), Topic: name, Data: r.Data, PublishedAt: r.Time, Offset: r.Offset, Persisted: true}
+		}
+		d, dr := b.deliverAll(name, msg)
+		if c := sl.waiting[msg.Offset]; c != nil {
+			c.delivered, c.dropped = uint64(d), uint64(dr)
+		}
+		sl.hw++
+	}
+}
+
+// Watermark is the subject's high watermark: subscribers have every offset
+// below it and none above.
+func (b *Broker) Watermark(name string) (uint64, error) {
+	if b.opts.DataDir == "" {
+		return 0, ErrNotPersistent
+	}
+	if !validSubject(name) {
+		return 0, ErrBadSubject
+	}
+	sl, err := b.subjectLog(name)
+	if err != nil {
+		return 0, err
+	}
+	sl.mu.Lock()
+	defer sl.mu.Unlock()
+	return sl.hw, nil
 }
 
 // ApplyReplicated is Publish for a follower: the record already has an offset
 // and a time from the leader, and it has to land at exactly that offset
-// (commitlog.ErrWrongOffset otherwise). Local subscribers get it like any
-// other message.
+// (commitlog.ErrWrongOffset otherwise). Local subscribers get it once it's
+// durable here, like any other message.
 func (b *Broker) ApplyReplicated(name string, off uint64, t time.Time, data []byte) error {
 	if b.opts.DataDir == "" {
 		return ErrNotPersistent
@@ -423,27 +616,38 @@ func (b *Broker) ApplyReplicated(name string, off uint64, t time.Time, data []by
 		return ErrBadSubject
 	}
 	b.mu.RLock()
-	defer b.mu.RUnlock()
 	if b.closed {
+		b.mu.RUnlock()
 		return ErrClosed
 	}
 	sl, err := b.subjectLog(name)
 	if err != nil {
+		b.mu.RUnlock()
 		return err
 	}
 
 	sl.mu.Lock()
 	if err := sl.log.WriteAtOffset(off, data, t); err != nil {
 		sl.mu.Unlock()
+		b.mu.RUnlock()
 		return err
 	}
 	msg := Message{
 		ID: b.nextMsgID.Add(1), Topic: name, Data: data, PublishedAt: t,
 		Offset: off, Persisted: true,
 	}
-	b.deliverAll(name, msg)
+	b.deliverRaw(name, msg)
+	sl.queueLocked(msg)
 	sl.mu.Unlock()
-	return sl.log.WaitDurable(off)
+	b.mu.RUnlock()
+
+	err = sl.log.WaitDurable(off)
+	b.mu.RLock()
+	if !b.closed {
+		b.advanceLocked(name, sl)
+	}
+	b.mu.RUnlock()
+	return err
 }
 
 type LogInfo struct {
@@ -538,6 +742,14 @@ func (b *Broker) deliverAll(name string, msg Message) (delivered, dropped int) {
 	return delivered, dropped
 }
 
+// deliverRaw is for replication streams, right when a record is written.
+// needs b.mu held (read is enough).
+func (b *Broker) deliverRaw(name string, msg Message) {
+	if t := b.raw[name]; t != nil {
+		t.deliver(msg, b.opts.MaxDrops)
+	}
+}
+
 // retireTopic removes a topic and keeps its counts. needs b.mu held for writing,
 // which also means no Publish is touching t right now.
 func (b *Broker) retireTopic(m map[string]*topic, name string, t *topic) {
@@ -591,7 +803,8 @@ func (b *Broker) Stats() Stats {
 
 	total := b.retired
 	subs := 0
-	for _, m := range []map[string]*topic{b.topics, b.patterns} {
+	// replication streams count too, like they did when they were ordinary subscriptions
+	for _, m := range []map[string]*topic{b.topics, b.patterns, b.raw} {
 		for _, t := range m {
 			t.mu.Lock()
 			total.add(t.counts)
@@ -644,7 +857,7 @@ func (b *Broker) Close() {
 		_ = v.(*subjectLog).log.Close()
 		return true
 	})
-	for _, m := range []map[string]*topic{b.topics, b.patterns} {
+	for _, m := range []map[string]*topic{b.topics, b.patterns, b.raw} {
 		for name, t := range m {
 			t.mu.Lock()
 			for _, s := range t.subs {

@@ -21,10 +21,23 @@ import (
 // leaderAcks is a leader on a real loopback port, with acks=all or not
 func leaderAcks(tb testing.TB, all bool, timeout time.Duration, sync commitlog.SyncPolicy) (*acks.Tracker, brokerpb.BrokerClient) {
 	tb.Helper()
-	b := broker.New(broker.Options{DataDir: tb.TempDir(), Log: commitlog.Options{Sync: sync}})
+	tr, _, c := leaderAcksBroker(tb, all, timeout, sync)
+	return tr, c
+}
+
+// same, plus the leader's broker. Wired like main: with acks=all the
+// watermark is capped at what the followers have.
+func leaderAcksBroker(tb testing.TB, all bool, timeout time.Duration, sync commitlog.SyncPolicy) (*acks.Tracker, *broker.Broker, brokerpb.BrokerClient) {
+	tb.Helper()
+	tr := acks.New(timeout)
+	opts := broker.Options{DataDir: tb.TempDir(), Log: commitlog.Options{Sync: sync}}
+	if all {
+		opts.CommitLimit = tr.CommittedNext
+	}
+	b := broker.New(opts)
 	tb.Cleanup(b.Close)
 	srv := server.New(b)
-	srv.Acks = acks.New(timeout)
+	srv.Acks = tr
 	srv.AcksAll = all
 
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -41,7 +54,7 @@ func leaderAcks(tb testing.TB, all bool, timeout time.Duration, sync commitlog.S
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { conn.Close() })
-	return srv.Acks, brokerpb.NewBrokerClient(conn)
+	return tr, b, brokerpb.NewBrokerClient(conn)
 }
 
 func waitConnected(tb testing.TB, tr *acks.Tracker) {
@@ -163,5 +176,75 @@ func BenchmarkPublishAcks(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+// with acks=all a subscriber on the leader only gets a record once the
+// follower has it: a leader crash right after can't take back what was read
+func TestAcksAllSubscribersSeeOnlyReplicated(t *testing.T) {
+	tr, lb, client := leaderAcksBroker(t, true, 5*time.Second, commitlog.SyncInterval)
+	fb, stop := followerOf(t, client, commitlog.SyncInterval)
+	defer stop()
+	waitConnected(t, tr)
+	sub, err := lb.Subscribe("payments")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 100
+	errs := make(chan error, 1)
+	go func() {
+		for want := uint64(0); want < n; want++ {
+			m, ok := <-sub.C()
+			if !ok {
+				errs <- fmt.Errorf("subscription closed at %d", want)
+				return
+			}
+			if m.Offset != want {
+				errs <- fmt.Errorf("got offset %d, want %d", m.Offset, want)
+				return
+			}
+			if have, _ := fb.NextOffset("payments"); have <= m.Offset {
+				errs <- fmt.Errorf("leader subscriber got offset %d, follower only has %d records", m.Offset, have)
+				return
+			}
+		}
+		errs <- nil
+	}()
+	for i := 0; i < n; i++ {
+		if _, err := client.Publish(context.Background(), &brokerpb.PublishRequest{Topic: "payments", Data: []byte(fmt.Sprint(i))}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case err := <-errs:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("subscriber stuck")
+	}
+}
+
+// the follower never confirms: the publish fails and leader subscribers never
+// see the record, also not after the follower leaves
+func TestAcksAllUnconfirmedNeverDelivered(t *testing.T) {
+	_, lb, client := leaderAcksBroker(t, true, 200*time.Millisecond, commitlog.SyncInterval)
+	sub, _ := lb.Subscribe("t")
+	fb := broker.New(broker.Options{DataDir: t.TempDir()})
+	defer fb.Close()
+	stop := runFollower(t, &Follower{Leader: noReports{client}, Broker: fb, Topics: []string{"t"}, MinBackoff: 10 * time.Millisecond})
+	waitFor(t, "a publish to time out", func() bool {
+		_, err := client.Publish(context.Background(), &brokerpb.PublishRequest{Topic: "t", Data: []byte("x")})
+		return status.Code(err) == codes.DeadlineExceeded
+	})
+	stop()
+	select {
+	case m := <-sub.C():
+		t.Fatalf("subscriber got unconfirmed offset %d", m.Offset)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if hw, _ := lb.Watermark("t"); hw != 0 {
+		t.Fatalf("watermark %d", hw)
 	}
 }

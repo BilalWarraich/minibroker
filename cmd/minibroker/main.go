@@ -82,11 +82,19 @@ func main() {
 		log.Fatal(err)
 	}
 
+	// with acks=all, subscribers only get what every follower has too
+	tracker := acks.New(*acksTimeout)
+	var commitLimit func(string) uint64
+	if *acksMode == "all" {
+		commitLimit = tracker.CommittedNext
+	}
+
 	b := broker.New(broker.Options{
 		BufferSize: *buf, MaxDrops: *maxDrops, ReplaySize: *replaySize,
 		DataDir:            *dataDir,
 		Log:                commitlog.Options{Sync: syncPolicy, SegmentBytes: *segmentBytes, RetentionBytes: *retentionBytes},
 		ReadOnlyFollowerOf: *follow,
+		CommitLimit:        commitLimit,
 	})
 
 	var ep *epoch.Store
@@ -129,7 +137,7 @@ func main() {
 		grpc.ChainStreamInterceptor(server.LoggingStream, auth.Stream),
 	)
 	srv := server.New(b)
-	srv.Acks = acks.New(*acksTimeout)
+	srv.Acks = tracker
 	srv.AcksAll = *acksMode == "all"
 	srv.Epoch = leaderEpoch
 	if srv.AcksAll {

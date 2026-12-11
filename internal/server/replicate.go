@@ -38,7 +38,10 @@ func (s *Server) Replicate(req *brokerpb.ReplicateRequest, stream brokerpb.Broke
 	}
 	if id := req.GetFollowerId(); id != "" && s.Acks != nil {
 		s.Acks.StreamOpened(id, topic)
-		defer s.Acks.StreamClosed(id, topic)
+		defer func() {
+			s.Acks.StreamClosed(id, topic)
+			s.b.AdvanceAll() // one fewer follower to wait for
+		}()
 	}
 	if next > end {
 		// the follower has records the leader doesn't: the logs have diverged
@@ -57,7 +60,9 @@ func (s *Server) Replicate(req *brokerpb.ReplicateRequest, stream brokerpb.Broke
 		})
 	}
 
-	sub, err := s.b.SubscribeFrom(topic, next, send)
+	// uncommitted: followers get records as soon as they're written, with
+	// acks=all the leader's watermark is waiting for them
+	sub, err := s.b.SubscribeUncommitted(topic, next, send)
 	if err != nil {
 		if status.Code(err) != codes.Unknown {
 			return err
@@ -133,6 +138,7 @@ func (s *Server) ListLogs(ctx context.Context, req *brokerpb.ListLogsRequest) (*
 func (s *Server) ReportOffset(ctx context.Context, req *brokerpb.ReportOffsetRequest) (*brokerpb.ReportOffsetResponse, error) {
 	if s.Acks != nil && req.GetFollowerId() != "" {
 		s.Acks.Report(req.GetFollowerId(), req.GetTopic(), req.GetDurableNext())
+		s.b.Advance(req.GetTopic())
 	}
 	return &brokerpb.ReportOffsetResponse{}, nil
 }
@@ -153,7 +159,10 @@ func (s *Server) FollowerSession(req *brokerpb.FollowerSessionRequest, stream br
 	}
 	if s.Acks != nil {
 		s.Acks.SessionOpened(req.GetFollowerId())
-		defer s.Acks.SessionClosed(req.GetFollowerId())
+		defer func() {
+			s.Acks.SessionClosed(req.GetFollowerId())
+			s.b.AdvanceAll()
+		}()
 	}
 	<-stream.Context().Done()
 	return nil

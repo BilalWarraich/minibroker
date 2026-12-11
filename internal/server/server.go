@@ -40,7 +40,31 @@ func (s *Server) Publish(ctx context.Context, req *brokerpb.PublishRequest) (*br
 		return nil, status.Error(codes.InvalidArgument, "message too big")
 	}
 
-	msg, delivered, dropped, err := s.b.Publish(req.GetTopic(), req.GetData())
+	// with acks=all the broker waits for the followers before it counts the
+	// record as acknowledged (and before counting who it was delivered to)
+	var wait func(broker.Message) error
+	var ackErr error
+	if s.AcksAll {
+		wait = func(m broker.Message) error {
+			ackErr = s.Acks.WaitFor(ctx, req.GetTopic(), m.Offset)
+			return ackErr
+		}
+	}
+	msg, delivered, dropped, err := s.b.PublishWait(req.GetTopic(), req.GetData(), wait)
+	if ackErr != nil {
+		// note the record is already on the leader at this point, so an
+		// error here means "not confirmed on the followers", not "not written".
+		// A client retrying can create a duplicate (consumers dedupe by content
+		// or an idempotency key, the classic ambiguity of a failed ack)
+		switch {
+		case errors.Is(ackErr, acks.ErrNoFollowers):
+			return nil, status.Errorf(codes.Unavailable, "%v (written on the leader at offset %d)", ackErr, msg.Offset)
+		case errors.Is(ackErr, acks.ErrTimeout):
+			return nil, status.Errorf(codes.DeadlineExceeded, "%v (written on the leader at offset %d)", ackErr, msg.Offset)
+		default:
+			return nil, status.FromContextError(ackErr).Err()
+		}
+	}
 	if errors.Is(err, broker.ErrReadOnly) {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
@@ -52,20 +76,6 @@ func (s *Server) Publish(ctx context.Context, req *brokerpb.PublishRequest) (*br
 	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
-	}
-	if s.AcksAll && msg.Persisted {
-		// note the record is already on the leader at this point, so an
-		// error here means "not confirmed on the followers", not "not written".
-		// A client retrying can create a duplicate (consumers dedupe by content
-		// or an idempotency key, the classic ambiguity of a failed ack)
-		switch err := s.Acks.WaitFor(ctx, req.GetTopic(), msg.Offset); {
-		case errors.Is(err, acks.ErrNoFollowers):
-			return nil, status.Errorf(codes.Unavailable, "%v (written on the leader at offset %d)", err, msg.Offset)
-		case errors.Is(err, acks.ErrTimeout):
-			return nil, status.Errorf(codes.DeadlineExceeded, "%v (written on the leader at offset %d)", err, msg.Offset)
-		case err != nil:
-			return nil, status.FromContextError(err).Err()
-		}
 	}
 	return &brokerpb.PublishResponse{
 		Id:        msg.ID,

@@ -177,3 +177,25 @@ func (t *Tracker) allHaveLocked(topic string, off uint64) bool {
 	}
 	return true
 }
+
+// CommittedNext is the watermark limit for acks=all: every connected
+// follower has durably written everything below it. With nobody connected
+// it's 0, nothing new is committed: a record that exists on one machine only
+// isn't handed to subscribers (the same call WaitFor makes for publishers).
+func (t *Tracker) CommittedNext(topic string) uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	conn := t.connectedLocked()
+	if len(conn) == 0 {
+		return 0
+	}
+	first := true
+	var lowest uint64
+	for f := range conn {
+		d := t.durable[f][topic]
+		if first || d < lowest {
+			lowest, first = d, false
+		}
+	}
+	return lowest
+}
