@@ -100,6 +100,9 @@ type Options struct {
 	RetentionBytes int64 // delete oldest segments to stay under this, 0 = keep everything
 	Sync           SyncPolicy
 	SyncEvery      time.Duration // for SyncInterval, default 100ms
+	// SyncFunc replaces f.Sync(), nil = the real thing. It's for tests that
+	// want a slow or failing disk (the broker's watermark tests use it).
+	SyncFunc func(f *os.File) error
 }
 
 type Record struct {
@@ -189,6 +192,14 @@ func Open(dir string, opts Options) (*Log, error) {
 			return nil, fmt.Errorf("commitlog: gap between segments %d and %d in %s", prev.base, l.segments[i].base, dir)
 		}
 	}
+
+	// whatever recovery found counts as durable from here on, make it true.
+	// otherwise DurableNext would say 0 until the first new append is synced
+	if err := l.sync(l.active().log); err != nil {
+		l.closeFiles()
+		return nil, err
+	}
+	l.gc.synced = l.active().next()
 
 	if opts.Sync == SyncInterval {
 		l.wg.Add(1)
@@ -425,6 +436,26 @@ func (l *Log) WaitDurable(off uint64) error {
 	return l.waitDurable(off + 1)
 }
 
+func (l *Log) sync(f *os.File) error {
+	if l.opts.SyncFunc != nil {
+		return l.opts.SyncFunc(f)
+	}
+	return syncFile(f)
+}
+
+// DurableNext: every offset below it is as durable as the sync policy
+// promises, i.e. WaitDurable for it would return right away. With
+// SyncAlways that's what's been fsynced, otherwise it's everything written.
+// The broker's high watermark starts from this.
+func (l *Log) DurableNext() uint64 {
+	if l.opts.Sync != SyncAlways {
+		return l.NextOffset()
+	}
+	l.gc.mu.Lock()
+	defer l.gc.mu.Unlock()
+	return l.gc.synced
+}
+
 func (l *Log) appendLocked(data []byte, t time.Time) (uint64, error) {
 	if l.closed {
 		return 0, ErrClosed
@@ -519,7 +550,7 @@ func (l *Log) syncActive() (uint64, error) {
 	if closed {
 		return 0, ErrClosed
 	}
-	if err := syncFile(s.log); err != nil {
+	if err := l.sync(s.log); err != nil {
 		l.fail(err)
 		return 0, l.failedErr()
 	}
@@ -548,7 +579,7 @@ func (l *Log) failedErr() error {
 // roll seals the active segment and starts a new one. Needs l.mu held.
 func (l *Log) roll() error {
 	old := l.active()
-	if err := syncFile(old.log); err != nil {
+	if err := l.sync(old.log); err != nil {
 		return err
 	}
 	if err := old.idx.Sync(); err != nil {
@@ -660,7 +691,7 @@ func (l *Log) syncLocked() error {
 	if l.closed || !l.dirty {
 		return nil
 	}
-	if err := syncFile(l.active().log); err != nil {
+	if err := l.sync(l.active().log); err != nil {
 		if l.failed == nil {
 			l.failed = fmt.Errorf("commitlog: fsync failed, refusing writes: %w", err)
 			log.Print(l.failed)

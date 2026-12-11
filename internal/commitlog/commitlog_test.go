@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -438,5 +439,55 @@ func TestWriteAtOffset(t *testing.T) {
 	// the timestamp is kept as given, so a follower's copy matches the leader's exactly
 	if r, _ := l.Read(1); !r.Time.Equal(ts) {
 		t.Fatalf("time = %v, want %v", r.Time, ts)
+	}
+}
+
+// DurableNext only moves once the fsync is done, and a reopened log counts
+// everything it recovered as durable
+func TestDurableNext(t *testing.T) {
+	dir := t.TempDir()
+	slow := make(chan struct{}, 1)
+	var hold atomic.Bool
+	l, err := Open(dir, Options{Sync: SyncAlways, SyncFunc: func(f *os.File) error {
+		if hold.Load() {
+			<-slow
+		}
+		return f.Sync()
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold.Store(true)
+	off, err := l.Write([]byte("a"), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := l.DurableNext(); got != 0 {
+		t.Fatalf("durable before the fsync: %d", got)
+	}
+	done := make(chan error)
+	go func() { done <- l.WaitDurable(off) }()
+	time.Sleep(20 * time.Millisecond)
+	if got := l.DurableNext(); got != 0 {
+		t.Fatalf("durable while the fsync is still running: %d", got)
+	}
+	slow <- struct{}{}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := l.DurableNext(); got != 1 {
+		t.Fatalf("after the fsync: %d", got)
+	}
+	hold.Store(false)
+	l.Write([]byte("b"), time.Now()) // written, never waited for
+	l.Close()
+
+	l2, err := Open(dir, Options{Sync: SyncAlways})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+	if got := l2.DurableNext(); got != 2 {
+		t.Fatalf("reopened: durable next %d, want 2", got)
 	}
 }
